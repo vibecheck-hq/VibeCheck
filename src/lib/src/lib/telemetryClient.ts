@@ -1,3 +1,4 @@
+import { SUPABASE_URL } from '@/lib/config';
 import { createClient } from '@supabase/supabase-js';
 
 // Raw 6-tuple: [x, y, timestamp_ms, pressure, tiltX, tiltY]
@@ -22,7 +23,7 @@ export interface DiagnosticResult {
   };
 }
 
-const supabaseUrl = import.meta.env.VITE_SUPABASE_URL || 'https://qnnnnvlissdqdwmkgrao.supabase.co';
+const supabaseUrl = SUPABASE_URL;
 const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
 
 export const supabase = createClient(supabaseUrl, supabaseAnonKey);
