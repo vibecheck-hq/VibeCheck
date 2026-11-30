@@ -1,84 +1,155 @@
-import Stripe from "npm:stripe@14.21.0";
-import { createClient } from "npm:@supabase/supabase-js@2.45.0";
+import Stripe from "https://esm.sh/stripe@14.21.0?target=deno";
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-ping",
-  "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 
-const PASS_CREDIT_LIMIT = 50;
-const PASS_PRICE_PENCE = 99;
+const PASS_TOTAL_DECODES = 50;
+const GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"];
+
+interface PhraseSignal {
+  quote: string;
+  signal: string;
+}
+
+interface ReplyOption {
+  label: string;
+  text: string;
+}
 
 interface DecodeResult {
   headline: string;
+  context_read: string;
   true_intent: string;
+  phrase_breakdown: PhraseSignal[];
   red_flags: string[];
   green_flags: string[];
-  executive_takeaway: string;
+  reply_options: ReplyOption[];
+  executive_summary: string;
 }
 
-function sanitizeDecodeResult(raw: any): DecodeResult | null {
-  if (!raw || typeof raw !== "object") return null;
-  if (typeof raw.headline !== "string" || typeof raw.true_intent !== "string" || typeof raw.executive_takeaway !== "string") {
-    return null;
-  }
+function sanitizeDecodeResult(raw: Record<string, unknown>): DecodeResult {
+  const toStringList = (val: unknown): string[] =>
+    Array.isArray(val) ? val.map((item) => String(item).trim()).filter(Boolean) : [];
+
+  const phrase_breakdown: PhraseSignal[] = Array.isArray(raw.phrase_breakdown)
+    ? raw.phrase_breakdown
+        .map((item) => {
+          const obj = item as Record<string, unknown>;
+          return {
+            quote: String(obj?.quote ?? "").trim(),
+            signal: String(obj?.signal ?? "").trim(),
+          };
+        })
+        .filter((p) => p.quote && p.signal)
+    : [];
+
+  const reply_options: ReplyOption[] = Array.isArray(raw.reply_options)
+    ? raw.reply_options
+        .map((item) => {
+          const obj = item as Record<string, unknown>;
+          return {
+            label: String(obj?.label ?? "").trim(),
+            text: String(obj?.text ?? "").trim(),
+          };
+        })
+        .filter((r) => r.label && r.text)
+    : [];
+
   return {
-    headline: raw.headline.trim(),
-    true_intent: raw.true_intent.trim(),
-    red_flags: Array.isArray(raw.red_flags) ? raw.red_flags.map(String) : [],
-    green_flags: Array.isArray(raw.green_flags) ? raw.green_flags.map(String) : [],
-    executive_takeaway: raw.executive_takeaway.trim(),
+    headline: String(raw.headline ?? "Subtext Decoded").trim(),
+    context_read: String(raw.context_read ?? "").trim(),
+    true_intent: String(raw.true_intent ?? "").trim(),
+    phrase_breakdown,
+    red_flags: toStringList(raw.red_flags),
+    green_flags: toStringList(raw.green_flags),
+    reply_options,
+    executive_summary: String(raw.executive_summary ?? "").trim(),
   };
 }
 
-async function decodeMessage(rawText: string): Promise<DecodeResult> {
-  const trimmed = rawText.trim();
-  const wordCount = trimmed.split(/\s+/).filter(Boolean).length;
-  const depthNote =
-    wordCount <= 3
-      ? "The user pasted a very short message (1-3 words). Give a crisp, literal pragmatic subtext read without inventing backstory."
-      : "Analyze the interpersonal subtext, power dynamics, and linguistic cues in depth, and include a concrete reply script inside executive_takeaway.";
+function extractJsonObject(text: string): Record<string, unknown> {
+  const cleaned = text.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+  try {
+    return JSON.parse(cleaned) as Record<string, unknown>;
+  } catch {
+    const start = cleaned.indexOf("{");
+    const end = cleaned.lastIndexOf("}");
+    if (start !== -1 && end > start) {
+      return JSON.parse(cleaned.slice(start, end + 1)) as Record<string, unknown>;
+    }
+    throw new Error("Model did not return valid JSON");
+  }
+}
 
-  const systemPrompt = `You are VibeCheck, an incisive, objective interpersonal subtext decoder.
-${depthNote}
-Analyze the user's pasted message and return ONLY valid JSON matching this exact structure:
-{
-  "headline": "A punchy 3-6 word summary of the underlying subtext",
-  "true_intent": "2-3 clear sentences explaining what the sender actually means beneath the surface.",
-  "red_flags": ["2 to 3 specific behavioral/linguistic caution signals in the message"],
-  "green_flags": ["1 to 2 positive or constructive signals in the message, or honest baseline markers"],
-  "executive_takeaway": "1-2 sentences of grounded, high-self-respect advice plus an exact copy-paste reply script in quotes."
-}`;
+async function decodeMessageWithAI(rawText: string): Promise<DecodeResult> {
+  const trimmed = rawText.trim();
+  const systemPrompt =
+    "You are VibeCheck, an elite UK-English subtext, negotiation, and interpersonal communications analyst. " +
+    "First identify what kind of message this actually is (e.g., buying/selling gear, work/client, mates, family, or dating)—NEVER assume dating unless the message is clearly romantic. " +
+    "Read the exact wording, pricing/leverage cues, omissions, qualifiers, and tone shifts. Be razor-sharp, concrete, and directly tied to the actual text—zero generic filler. " +
+    "Return ONLY a valid JSON object matching this exact schema:\n" +
+    "{\n" +
+    '  "headline": "4-9 word punchy verdict tailored specifically to this message",\n' +
+    '  "context_read": "1-2 sentences naming the real dynamic (who holds leverage, what is unsaid, and what they are angling for)",\n' +
+    '  "true_intent": "3-4 concrete sentences breaking down the underlying motive, pressure points, and hidden assumptions behind their exact phrasing",\n' +
+    '  "phrase_breakdown": [\n' +
+    '    { "quote": "exact short phrase from their message", "signal": "sharp 1-sentence decode of why they chose those words" }\n' +
+    "  ],\n" +
+    '  "red_flags": ["2-4 concrete watch-outs, leverage traps, or gaps in what they left out"],\n' +
+    '  "green_flags": ["2-4 genuine positive signals, flexibility cues, or openings you can use"],\n' +
+    '  "reply_options": [\n' +
+    '    { "label": "Direct", "text": "copy-ready natural UK reply matched to this exact topic" },\n' +
+    '    { "label": "Strategic Leverage", "text": "copy-ready reply that tests their position or improves your terms" },\n' +
+    '    { "label": "Cool / Low-Pressure", "text": "copy-ready relaxed reply that keeps the upper hand" }\n' +
+    "  ],\n" +
+    '  "executive_summary": "1-2 crisp tactical sentences telling the user the single smartest move right now"\n' +
+    "}";
+
+  const userPrompt = `Decode this message thoroughly:\n\n"""\n${trimmed}\n"""`;
 
   const geminiKey = Deno.env.get("GEMINI_API_KEY");
-  if (geminiKey) {
-    try {
-      const resp = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          signal: AbortSignal.timeout(10000),
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: systemPrompt }] },
-            contents: [{ role: "user", parts: [{ text: `Decode this message:\n\n"${trimmed}"` }] }],
-            generationConfig: { responseMimeType: "application/json", temperature: 0.4 },
-          }),
-        }
-      );
+  const errors: string[] = [];
 
-      if (resp.ok) {
-        const data = await resp.json();
-        const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (text) {
-          const parsed = sanitizeDecodeResult(JSON.parse(text));
-          if (parsed) return parsed;
+  if (geminiKey) {
+    for (const model of GEMINI_MODELS) {
+      try {
+        const resp = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiKey}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              systemInstruction: { parts: [{ text: systemPrompt }] },
+              contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+              generationConfig: {
+                responseMimeType: "application/json",
+                temperature: 0.45,
+              },
+            }),
+          },
+        );
+
+        if (resp.ok) {
+          const data = await resp.json();
+          const content = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (content) {
+            return sanitizeDecodeResult(extractJsonObject(content));
+          }
+          errors.push(`${model}: empty candidate text`);
+        } else {
+          const errBody = await resp.text();
+          errors.push(`${model} HTTP ${resp.status}: ${errBody.slice(0, 200)}`);
         }
+      } catch (err) {
+        errors.push(`${model}: ${(err as Error).message}`);
       }
-    } catch (e) {
-      console.error("Gemini decode fallback triggered:", e);
     }
+  } else {
+    errors.push("GEMINI_API_KEY is not set in Supabase Edge Function Secrets");
   }
 
   const openaiKey = Deno.env.get("OPENAI_API_KEY");
@@ -90,141 +161,71 @@ Analyze the user's pasted message and return ONLY valid JSON matching this exact
           "Content-Type": "application/json",
           Authorization: `Bearer ${openaiKey}`,
         },
-        signal: AbortSignal.timeout(10000),
         body: JSON.stringify({
           model: "gpt-4o-mini",
           response_format: { type: "json_object" },
           messages: [
             { role: "system", content: systemPrompt },
-            { role: "user", content: `Decode this message:\n\n"${trimmed}"` },
+            { role: "user", content: userPrompt },
           ],
-          temperature: 0.4,
+          temperature: 0.45,
         }),
       });
       if (resp.ok) {
         const data = await resp.json();
-        const content = data.choices?.[0]?.message?.content;
+        const content = data?.choices?.[0]?.message?.content;
         if (content) {
-          const parsed = sanitizeDecodeResult(JSON.parse(content));
-          if (parsed) return parsed;
+          return sanitizeDecodeResult(extractJsonObject(content));
         }
+      } else {
+        errors.push(`OpenAI HTTP ${resp.status}`);
       }
-    } catch (e) {
-      console.error("OpenAI decode fallback triggered:", e);
+    } catch (err) {
+      errors.push(`OpenAI: ${(err as Error).message}`);
     }
   }
 
-  const lower = trimmed.toLowerCase();
-  const questionCount = (trimmed.match(/\?/g) || []).length;
-  const exclamCount = (trimmed.match(/!/g) || []).length;
-  const periodEnd = trimmed.endsWith(".") && wordCount <= 6;
-
-  const hedgeWords = ["maybe", "idk", "not sure", "busy", "later", "see how", "might", "tbh", "crazy week", "a lot on"];
-  const warmWords = ["love", "can't wait", "definitely", "excited", "soon", "miss", "keen", "free"];
-  const defensiveWords = ["whatever", "fine", "k.", "ok.", "up to you", "nevermind", "forget it", "done wrong"];
-
-  const hasHedges = hedgeWords.some((w) => lower.includes(w));
-  const hasWarmth = warmWords.some((w) => lower.includes(w));
-  const hasDefensive = defensiveWords.some((w) => lower.includes(w)) || periodEnd;
-
-  if (hasDefensive) {
-    return {
-      headline: "Guarded Withdrawal Disguised as Politeness",
-      true_intent:
-        "The clipped syntax and abrupt punctuation signal emotional friction or unspoken annoyance. They are pulling back to see if you will chase or over-explain.",
-      red_flags: [
-        "Abrupt phrasing shuts down open dialogue rather than addressing the issue",
-        "Implicitly expects you to read between the lines instead of communicating openly",
-      ],
-      green_flags: [
-        "They are still replying rather than ghosting completely",
-        "Clear signal of their current mood so you don't waste energy pushing right now",
-      ],
-      executive_takeaway:
-        'Do not double-text or send a paragraph. Match their brevity, give them space, or reply simply: "All good—let me know when you\'re free to catch up properly."',
-    };
-  }
-
-  if (hasHedges && !hasWarmth && questionCount === 0) {
-    return {
-      headline: "Soft Cushioning Without Concrete Commitment",
-      true_intent:
-        "They want to keep the door warm without locking themselves into a firm plan right now. You are being placed on a low-stakes backburner while they manage other priorities.",
-      red_flags: [
-        "Non-committal phrasing leaves the scheduling burden on you",
-        "No specific counter-offer or alternative date proposed",
-      ],
-      green_flags: [
-        "Tone remains polite and avoids overt hostility",
-        "Leaves room for casual low-pressure reconnection later",
-      ],
-      executive_takeaway:
-        'Stop pitching dates. Reply warmly in one line: "No stress at all, give me a shout when your week clears up!" and shift your focus elsewhere until they initiate.',
-    };
-  }
-
-  if (hasWarmth || exclamCount > 0 || questionCount > 0) {
-    return {
-      headline: "Genuine Engagement With Cautious Pacing",
-      true_intent:
-        "Their linguistic energy and forward-looking cues show real interest in keeping the momentum going, even if they are balancing normal day-to-day friction.",
-      red_flags: [
-        "Slight ambiguity in exact timing if not locked down soon",
-        "Texting momentum can stall if it stays purely in chat mode",
-      ],
-      green_flags: [
-        "Active engagement markers indicate genuine investment in the exchange",
-        "Open-ended structure invites a natural, low-friction continuation",
-      ],
-      executive_takeaway:
-        'Take their message at face value—respond with matching warmth: "Love that—let\'s do Thursday at 7? Let me know if that works for you."',
-    };
-  }
-
-  return {
-    headline: "Measured Neutrality Testing Your Next Move",
-    true_intent:
-      "This message is intentionally low-exposure: they are sharing just enough information to keep the thread alive while gauging your tone and investment level.",
-    red_flags: [
-      "Low emotional specificity makes it easy to project your own anxiety onto the text",
-      "Lack of a clear hook puts the conversational ball back in your court",
-    ],
-    green_flags: [
-      "Clean, drama-free delivery with no manipulative guilt-tripping",
-      "Neutral baseline that allows you to set the frame",
-    ],
-    executive_takeaway:
-      'Reply with relaxed clarity and steer toward a concrete next step: "Sounds good! How\'s your week looking for a quick drink?"',
-  };
+  console.error("All live AI decode attempts failed:", errors.join(" | "));
+  throw new Error(`Live AI decode failed (${errors[0] || "no provider configured"}). Check GEMINI_API_KEY in Supabase Secrets.`);
 }
 
-async function getRemainingCreditsForSession(
-  supabase: any,
-  stripeSessionId: string
-): Promise<number> {
+async function lookupJob(
+  supabase: ReturnType<typeof createClient> | null,
+  jobId?: string,
+  stripeSessionId?: string,
+) {
+  if (!supabase) return null;
   try {
-    const { count, error } = await supabase
-      .from("decode_jobs")
-      .select("id", { count: "exact", head: true })
-      .eq("stripe_session_id", stripeSessionId)
-      .eq("status", "unlocked");
-
-    if (!error && typeof count === "number") {
-      return Math.max(0, PASS_CREDIT_LIMIT - count);
+    let query = supabase.from("decode_jobs").select("*");
+    if (jobId) {
+      query = query.eq("id", jobId);
+    } else if (stripeSessionId) {
+      query = query.eq("stripe_session_id", stripeSessionId);
+    } else {
+      return null;
     }
+    const { data, error } = await query.maybeSingle();
+    if (error) {
+      console.error("decode_jobs lookup warning:", error.message);
+      return null;
+    }
+    return data;
   } catch (err) {
-    console.error("Credit count lookup warning:", err);
+    console.error("decode_jobs lookup error:", err);
+    return null;
   }
-  return PASS_CREDIT_LIMIT - 1;
 }
 
-Deno.serve(async (req) => {
+Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
   }
 
-  if (req.headers.get("x-ping") === "keep-alive") {
-    return new Response("pong", { headers: corsHeaders, status: 200 });
+  if (req.method !== "POST") {
+    return new Response(JSON.stringify({ error: "Method not allowed" }), {
+      status: 405,
+      headers: { ...corsHeaders, "Content-Type": "application/json" },
+    });
   }
 
   try {
@@ -234,155 +235,193 @@ Deno.serve(async (req) => {
     }
 
     const stripe = new Stripe(stripeKey, {
-      apiVersion: "2023-10-16",
       httpClient: Stripe.createFetchHttpClient(),
     });
 
-    const supabaseUrl = Deno.env.get("SUPABASE_URL") || "https://qnnnnvlissdqdwmkgrao.supabase.co";
-    const supabaseKey =
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || Deno.env.get("SUPABASE_ANON_KEY") || "";
-    const supabase = createClient(supabaseUrl, supabaseKey);
+    const supabaseUrl = Deno.env.get("SUPABASE_URL");
+    const supabaseKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+    const supabase = supabaseUrl && supabaseKey ? createClient(supabaseUrl, supabaseKey) : null;
 
     const body = await req.json();
 
-    // 1. VERIFY POST-PAYMENT REVEAL POLLING
-    if (body.action === "verify" || body.session_uuid) {
-      const sessionUuid: string = body.session_uuid || "";
-      let stripeSessionId: string | null = body.stripe_session_id || null;
-      let rawText = "";
+    // -------------------------------------------------------------------------
+    // MODE 1: VERIFY COMPLETED CHECKOUT SESSION (return from Stripe or webhook)
+    // -------------------------------------------------------------------------
+    if (body.action === "verify" || body.session_id || body.stripe_session_id) {
+      const jobId = typeof body.job_id === "string" ? body.job_id.trim() : "";
+      const stripeSessionId = String(body.stripe_session_id || body.session_id || "").trim();
+      const clientFallbackText = typeof body.raw_text === "string" ? body.raw_text.trim() : "";
 
-      if (sessionUuid && !sessionUuid.startsWith("cs_")) {
-        const { data: existingJob } = await supabase
-          .from("decode_jobs")
-          .select("*")
-          .eq("id", sessionUuid)
-          .maybeSingle();
+      const existingJob = await lookupJob(supabase, jobId || undefined, stripeSessionId || undefined);
 
-        if (existingJob) {
-          stripeSessionId = stripeSessionId || existingJob.stripe_session_id;
-          if (existingJob.status === "unlocked" && existingJob.decode_result) {
-            const creditsRemaining = stripeSessionId
-              ? await getRemainingCreditsForSession(supabase, stripeSessionId)
-              : PASS_CREDIT_LIMIT - 1;
-
-            return new Response(
-              JSON.stringify({
-                status: "unlocked",
-                instant_unlock: true,
-                decode_result: existingJob.decode_result,
-                stripe_session_id: stripeSessionId,
-                credits_remaining: creditsRemaining,
-              }),
-              { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 200 }
-            );
+      // Already decoded & saved in DB — return immediately without double-charging
+      if (existingJob && existingJob.status === "completed" && existingJob.decode_result) {
+        let creditsRemaining = PASS_TOTAL_DECODES - 1;
+        const resolvedSessionId = existingJob.stripe_session_id || stripeSessionId;
+        if (resolvedSessionId) {
+          try {
+            const s = await stripe.checkout.sessions.retrieve(resolvedSessionId);
+            const used = Math.max(1, Number(s.metadata?.decodes_used || "1"));
+            creditsRemaining = Math.max(0, PASS_TOTAL_DECODES - used);
+          } catch {
+            // Keep default if Stripe metadata lookup fails
           }
-          rawText = existingJob.raw_text || "";
         }
-      } else if (sessionUuid?.startsWith("cs_")) {
-        stripeSessionId = sessionUuid;
+        return new Response(
+          JSON.stringify({
+            status: "completed",
+            job_id: existingJob.id,
+            decode_result: existingJob.decode_result,
+            credits_remaining: creditsRemaining,
+            stripe_session_id: resolvedSessionId,
+          }),
+          { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+        );
       }
 
       if (!stripeSessionId) {
-        return new Response(
-          JSON.stringify({ status: "pending", message: "Awaiting Stripe session ID" }),
-          { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 200 }
-        );
+        return new Response(JSON.stringify({ status: "pending", message: "Awaiting Stripe session ID" }), {
+          status: 200,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
       }
 
       const checkoutSession = await stripe.checkout.sessions.retrieve(stripeSessionId);
-
       if (checkoutSession.payment_status !== "paid") {
         return new Response(
           JSON.stringify({ status: "pending", payment_status: checkoutSession.payment_status }),
-          { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 200 }
+          { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
         );
       }
 
-      if (!rawText && checkoutSession.metadata?.raw_text) {
-        rawText = checkoutSession.metadata.raw_text;
+      const rawText =
+        existingJob?.raw_text ||
+        clientFallbackText ||
+        checkoutSession.metadata?.raw_text ||
+        "";
+
+      if (!rawText) {
+        return new Response(JSON.stringify({ error: "No message text found for this checkout session" }), {
+          status: 400,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
       }
 
-      const decodeResult = await decodeMessage(rawText || "Message text unavailable.");
+      const decodeResult = await decodeMessageWithAI(rawText);
 
-      if (sessionUuid && !sessionUuid.startsWith("cs_")) {
+      const usedBefore = Number(checkoutSession.metadata?.decodes_used || "0");
+      const newUsed = usedBefore === 0 ? 1 : usedBefore;
+      const creditsRemaining = Math.max(0, PASS_TOTAL_DECODES - newUsed);
+
+      if (usedBefore === 0) {
+        await stripe.checkout.sessions.update(checkoutSession.id, {
+          metadata: {
+            ...(checkoutSession.metadata || {}),
+            decodes_used: "1",
+          },
+        });
+      }
+
+      if (supabase && existingJob?.id) {
         await supabase
           .from("decode_jobs")
           .update({
-            status: "unlocked",
+            status: "completed",
             decode_result: decodeResult,
-            stripe_session_id: stripeSessionId,
+            stripe_session_id: checkoutSession.id,
           })
-          .eq("id", sessionUuid);
+          .eq("id", existingJob.id);
       }
-
-      const creditsRemaining = await getRemainingCreditsForSession(supabase, stripeSessionId);
 
       return new Response(
         JSON.stringify({
-          status: "unlocked",
-          instant_unlock: true,
+          status: "completed",
+          job_id: existingJob?.id || jobId || undefined,
           decode_result: decodeResult,
-          stripe_session_id: stripeSessionId,
           credits_remaining: creditsRemaining,
+          stripe_session_id: checkoutSession.id,
         }),
-        { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 200 }
+        { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
       );
     }
 
-    // 2. NEW DECODE OR INSTANT CREDIT UNLOCK
-    const rawText: string = (body.raw_text || body.text || "").trim();
-    const existingCsId: string | null = body.stripe_session_id || null;
-    const returnOrigin: string =
-      body.return_origin || body.origin || req.headers.get("origin") || "https://vibecheck-hq.vercel.app";
+    // -------------------------------------------------------------------------
+    // MODE 2: START NEW DECODE (USE EXISTING 50-PASS OR CREATE STRIPE CHECKOUT)
+    // -------------------------------------------------------------------------
+    const rawText = typeof body.raw_text === "string" ? body.raw_text.trim() : "";
+    const passSessionId = typeof body.pass_session_id === "string" ? body.pass_session_id.trim() : "";
+    const safeOrigin =
+      typeof body.return_origin === "string" && body.return_origin.startsWith("http")
+        ? body.return_origin.replace(/\/$/, "")
+        : "https://vibecheck-hq.vercel.app";
 
     if (!rawText) {
-      throw new Error("Please paste a message to decode.");
+      return new Response(JSON.stringify({ error: "Please paste a message to decode." }), {
+        status: 400,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
     }
 
-    // Check if user has an active, paid 50-Decode Pass with remaining credits
-    if (existingCsId && existingCsId.startsWith("cs_")) {
+    // 2A. If user already has a paid pass with remaining credits, decode immediately — NO Stripe redirect
+    if (passSessionId && passSessionId.startsWith("cs_")) {
       try {
-        const existingSession = await stripe.checkout.sessions.retrieve(existingCsId);
+        const existingSession = await stripe.checkout.sessions.retrieve(passSessionId);
         if (existingSession.payment_status === "paid") {
-          const creditsBefore = await getRemainingCreditsForSession(supabase, existingCsId);
-          if (creditsBefore > 0) {
-            const decodeResult = await decodeMessage(rawText);
-            const { data: unlockedJob } = await supabase
-              .from("decode_jobs")
-              .insert({
-                raw_text: rawText,
-                status: "unlocked",
-                decode_result: decodeResult,
-                stripe_session_id: existingCsId,
-              })
-              .select("id")
-              .single();
+          const existingMeta = existingSession.metadata || {};
+          const usedCount = Number(existingMeta.decodes_used || "0");
 
-            const creditsRemaining = Math.max(0, creditsBefore - 1);
+          if (usedCount < PASS_TOTAL_DECODES) {
+            const decodeResult = await decodeMessageWithAI(rawText);
+            const nextUsed = usedCount + 1;
+            const creditsRemaining = Math.max(0, PASS_TOTAL_DECODES - nextUsed);
+
+            await stripe.checkout.sessions.update(passSessionId, {
+              metadata: {
+                ...existingMeta,
+                decodes_used: String(nextUsed),
+              },
+            });
+
+            let passJobId: string | undefined;
+            if (supabase) {
+              const { data: inserted } = await supabase
+                .from("decode_jobs")
+                .insert({
+                  raw_text: rawText,
+                  status: "completed",
+                  decode_result: decodeResult,
+                  stripe_session_id: passSessionId,
+                })
+                .select("id")
+                .maybeSingle();
+              passJobId = inserted?.id;
+            }
 
             return new Response(
               JSON.stringify({
-                instant_unlock: true,
-                status: "unlocked",
+                status: "completed",
+                job_id: passJobId,
                 decode_result: decodeResult,
-                session_id: unlockedJob?.id || existingCsId,
-                stripe_session_id: existingCsId,
                 credits_remaining: creditsRemaining,
+                stripe_session_id: passSessionId,
               }),
-              { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 200 }
+              { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
             );
           }
         }
-      } catch (csErr) {
-        console.warn("Saved Stripe session check failed, creating fresh checkout:", csErr);
+      } catch (passErr) {
+        // Surface AI errors directly instead of sending a paid user back to Stripe
+        if ((passErr as Error).message.includes("Live AI decode failed")) {
+          throw passErr;
+        }
+        console.warn("Pass session check fell through to new checkout:", passErr);
       }
     }
 
-    // 3. CREATE FRESH STRIPE CHECKOUT SESSION (99p GBP FOR 50 DECODES)
+    // 2B. No active pass (or 0 credits left) — create a fresh 99p Stripe Checkout session
     let jobId: string | null = null;
-
-    try {
-      const { data: insertedJob, error: dbErr } = await supabase
+    if (supabase) {
+      const { data: createdJob, error: insertError } = await supabase
         .from("decode_jobs")
         .insert({
           raw_text: rawText,
@@ -391,44 +430,40 @@ Deno.serve(async (req) => {
         .select("id")
         .single();
 
-      if (!dbErr && insertedJob?.id) {
-        jobId = insertedJob.id;
+      if (insertError) {
+        console.warn("Non-fatal decode_jobs insert warning:", insertError.message);
+      } else {
+        jobId = createdJob.id;
       }
-    } catch (dbEx) {
-      console.error("Non-fatal DB insert warning:", dbEx);
     }
 
-    const lineItem = {
-      price_data: {
-        currency: "gbp",
-        product_data: {
-          name: "VibeCheck — 50-Decode Pass",
-          description: "Instant True Intent, Red/Green Flags & Reply Playbook (50 Decodes)",
-        },
-        unit_amount: PASS_PRICE_PENCE,
-      },
-      quantity: 1,
-    };
-
-    const successUrl = jobId
-      ? `${returnOrigin}/?session=${jobId}&cs={CHECKOUT_SESSION_ID}`
-      : `${returnOrigin}/?session={CHECKOUT_SESSION_ID}&cs={CHECKOUT_SESSION_ID}`;
-
     const session = await stripe.checkout.sessions.create({
-      payment_method_types: ["card", "link"],
       mode: "payment",
-      billing_address_collection: "auto",
-      line_items: [lineItem],
-      success_url: successUrl,
-      cancel_url: returnOrigin,
+      payment_method_types: ["card", "link"],
+      line_items: [
+        {
+          price_data: {
+            currency: "gbp",
+            unit_amount: 99,
+            product_data: {
+              name: "VibeCheck — 50-Decode Pass",
+              description: "Unlock 50 full AI subtext decodes with phrase analysis & reply options.",
+            },
+          },
+          quantity: 1,
+        },
+      ],
+      success_url: `${safeOrigin}/?session_id={CHECKOUT_SESSION_ID}${jobId ? `&job_id=${jobId}` : ""}`,
+      cancel_url: `${safeOrigin}/?cancelled=1`,
       client_reference_id: jobId || undefined,
       metadata: {
-        job_id: jobId || "metadata_only",
+        job_id: jobId || "",
         raw_text: rawText.slice(0, 450),
+        decodes_used: "0",
       },
     });
 
-    if (jobId && session.id) {
+    if (supabase && jobId) {
       await supabase
         .from("decode_jobs")
         .update({ stripe_session_id: session.id })
@@ -438,22 +473,16 @@ Deno.serve(async (req) => {
     return new Response(
       JSON.stringify({
         checkout_url: session.url,
-        url: session.url,
-        session_id: jobId || session.id,
+        session_id: session.id,
+        job_id: jobId,
       }),
-      {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-        status: 200,
-      }
+      { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
     );
-  } catch (error: any) {
-    console.error("VibeCheck Checkout Error:", error);
+  } catch (err) {
+    console.error("create-checkout error:", err);
     return new Response(
-      JSON.stringify({ error: error.message || "Internal server error" }),
-      {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-        status: 400,
-      }
+      JSON.stringify({ error: (err as Error).message || "Internal server error" }),
+      { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } },
     );
   }
 });
