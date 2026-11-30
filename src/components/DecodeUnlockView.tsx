@@ -5,13 +5,26 @@ import { useUnlockPoll } from '@/hooks/useUnlockPoll';
 interface DecodeUnlockViewProps {
   sessionUuid: string;
   stripeSessionId: string;
+  onCreditsUpdated: (credits: number) => void;
+  onReset: () => void;
 }
 
-export function DecodeUnlockView({ sessionUuid, stripeSessionId }: DecodeUnlockViewProps) {
-  const { state, retry } = useUnlockPoll(sessionUuid, stripeSessionId);
+export function DecodeUnlockView({
+  sessionUuid,
+  stripeSessionId,
+  onCreditsUpdated,
+  onReset,
+}: DecodeUnlockViewProps) {
+  const { state, retry } = useUnlockPoll(sessionUuid, stripeSessionId, onCreditsUpdated);
 
   if (state.phase === 'unlocked') {
-    return <DecodeReport decode={state.decode} creditsRemaining={state.creditsRemaining} />;
+    return (
+      <DecodeReport
+        decode={state.decode}
+        creditsRemaining={state.creditsRemaining}
+        onReset={onReset}
+      />
+    );
   }
 
   if (state.phase === 'error') {

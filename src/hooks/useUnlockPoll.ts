@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
 import { verifyUnlock, type DecodeResult } from '@/lib/checkoutApi';
 
-const POLL_INTERVAL_MS = 2500;
-const MAX_ATTEMPTS = 40;
+const POLL_INTERVAL_MS = 2000;
+const MAX_ATTEMPTS = 20;
 
 export type UnlockState =
   | { phase: 'checking' }
@@ -10,7 +10,11 @@ export type UnlockState =
   | { phase: 'unlocked'; decode: DecodeResult; creditsRemaining: number }
   | { phase: 'error'; message: string };
 
-export function useUnlockPoll(sessionUuid: string, stripeSessionId: string) {
+export function useUnlockPoll(
+  sessionUuid: string,
+  stripeSessionId: string,
+  onCreditsUpdated?: (credits: number) => void,
+) {
   const [state, setState] = useState<UnlockState>({ phase: 'checking' });
   const [runId, setRunId] = useState(0);
 
@@ -28,6 +32,7 @@ export function useUnlockPoll(sessionUuid: string, stripeSessionId: string) {
 
         if (result.state === 'unlocked') {
           setState({ phase: 'unlocked', decode: result.decode, creditsRemaining: result.creditsRemaining });
+          onCreditsUpdated?.(result.creditsRemaining);
           return;
         }
         if (attempt >= MAX_ATTEMPTS) {
@@ -51,7 +56,7 @@ export function useUnlockPoll(sessionUuid: string, stripeSessionId: string) {
       cancelled = true;
       window.clearTimeout(timeoutId);
     };
-  }, [sessionUuid, stripeSessionId, runId]);
+  }, [sessionUuid, stripeSessionId, runId, onCreditsUpdated]);
 
   const retry = () => setRunId((id) => id + 1);
 

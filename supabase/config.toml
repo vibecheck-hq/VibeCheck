@@ -4,8 +4,5 @@ entrypoint = "./functions/telemetry-api/index.ts"
 
 [functions.create-checkout]
 verify_jwt = false
-entrypoint = "./functions/create-checkout/index.ts"
-
 [functions.stripe-webhook]
 verify_jwt = false
-entrypoint = "./functions/stripe-webhook/index.ts"

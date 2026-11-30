@@ -1,23 +1,37 @@
 import { useState } from 'react';
-import { AlertCircle, Loader2, Lock } from 'lucide-react';
-import { startCheckout } from '@/lib/checkoutApi';
+import { AlertCircle, Loader2, Lock, Sparkles } from 'lucide-react';
+import { startCheckout, type DecodeResult } from '@/lib/checkoutApi';
 
 interface VibeCheckCheckoutButtonProps {
   text: string;
   price: string;
+  creditsRemaining: number;
+  onInstantDecode: (decode: DecodeResult, creditsRemaining: number) => void;
 }
 
-export function VibeCheckCheckoutButton({ text, price }: VibeCheckCheckoutButtonProps) {
+export function VibeCheckCheckoutButton({
+  text,
+  price,
+  creditsRemaining,
+  onInstantDecode,
+}: VibeCheckCheckoutButtonProps) {
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
   const trimmed = text.trim();
+  const hasPass = creditsRemaining > 0;
   const isDisabled = trimmed.length === 0 || isLoading;
 
   async function handleUnlock() {
     setIsLoading(true);
     setErrorMessage('');
     try {
-      window.location.href = await startCheckout(trimmed);
+      const result = await startCheckout(trimmed);
+      if (result.kind === 'unlocked') {
+        onInstantDecode(result.decode, result.creditsRemaining);
+        setIsLoading(false);
+        return;
+      }
+      window.location.href = result.checkoutUrl;
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Something went wrong. Please try again.');
       setIsLoading(false);
@@ -34,10 +48,20 @@ export function VibeCheckCheckoutButton({ text, price }: VibeCheckCheckoutButton
       >
         {isLoading ? (
           <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
+        ) : hasPass ? (
+          <Sparkles className="h-5 w-5 transition-transform duration-200 group-hover:scale-110" aria-hidden="true" />
         ) : (
           <Lock className="h-5 w-5 transition-transform duration-200 group-hover:scale-110" aria-hidden="true" />
         )}
-        <span>{isLoading ? 'Opening secure checkout...' : `Unlock 50 decodes for ${price}`}</span>
+        <span>
+          {isLoading
+            ? hasPass
+              ? 'Decoding subtext...'
+              : 'Opening secure checkout...'
+            : hasPass
+              ? `Decode message (${creditsRemaining} ${creditsRemaining === 1 ? 'decode' : 'decodes'} left)`
+              : `Unlock 50 decodes for ${price}`}
+        </span>
       </button>
 
       {errorMessage && (
