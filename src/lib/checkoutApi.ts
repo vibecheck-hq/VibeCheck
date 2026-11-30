@@ -1,98 +1,252 @@
-import { SUPABASE_URL } from '@/lib/config';
+import { SUPABASE_URL } from './config';
+
+export interface DecodePhraseSignal {
+  quote: string;
+  signal: string;
+}
+
+export interface DecodeReplyOption {
+  label: string;
+  text: string;
+}
 
 export interface DecodeResult {
   headline: string;
+  context_read?: string;
   true_intent: string;
+  phrase_breakdown?: DecodePhraseSignal[];
   red_flags: string[];
   green_flags: string[];
-  executive_takeaway: string;
+  reply_options?: DecodeReplyOption[];
+  executive_summary: string;
 }
 
-export type UnlockStatus =
-  | { state: 'pending' }
-  | { state: 'unlocked'; decode: DecodeResult; creditsRemaining: number };
+export interface StoredPass {
+  sessionId: string;
+  creditsRemaining: number;
+  updatedAt: number;
+}
 
-export class CheckoutError extends Error {}
+export type VerifyResult =
+  | { status: 'pending' }
+  | {
+      status: 'completed';
+      decode: DecodeResult;
+      creditsRemaining: number;
+      stripeSessionId: string;
+    };
 
-const CHECKOUT_FUNCTION_URL = `${SUPABASE_URL}/functions/v1/create-checkout`;
-const REQUEST_TIMEOUT_MS = 15000;
+export type StartVibeCheckResult =
+  | {
+      kind: 'completed';
+      decode: DecodeResult;
+      creditsRemaining: number;
+      stripeSessionId: string;
+    }
+  | {
+      kind: 'checkout';
+      checkoutUrl: string;
+    };
+
+export class CheckApiError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CheckApiError';
+  }
+}
+
+const PASS_STORAGE_KEY = 'vibecheck_pass_v1';
+const DRAFT_STORAGE_KEY = 'vibecheck_pending_draft_v1';
+const REQUEST_TIMEOUT_MS = 35000;
+
+export function getStoredPass(): StoredPass | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(PASS_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredPass>;
+    if (
+      typeof parsed.sessionId === 'string' &&
+      parsed.sessionId.startsWith('cs_') &&
+      typeof parsed.creditsRemaining === 'number' &&
+      parsed.creditsRemaining > 0
+    ) {
+      return {
+        sessionId: parsed.sessionId,
+        creditsRemaining: parsed.creditsRemaining,
+        updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveStoredPass(sessionId: string, creditsRemaining: number): StoredPass | null {
+  if (typeof window === 'undefined') return null;
+  if (!sessionId || !sessionId.startsWith('cs_') || creditsRemaining <= 0) {
+    clearStoredPass();
+    return null;
+  }
+  const pass: StoredPass = {
+    sessionId,
+    creditsRemaining,
+    updatedAt: Date.now(),
+  };
+  try {
+    window.localStorage.setItem(PASS_STORAGE_KEY, JSON.stringify(pass));
+  } catch {
+    // Ignore private-mode storage failures
+  }
+  return pass;
+}
+
+export function clearStoredPass(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(PASS_STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+export function savePendingDraft(text: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(DRAFT_STORAGE_KEY, text);
+  } catch {
+    // Ignore
+  }
+}
+
+export function getPendingDraft(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    return window.sessionStorage.getItem(DRAFT_STORAGE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function clearPendingDraft(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.removeItem(DRAFT_STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-function isStringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((item) => typeof item === 'string');
-}
-
 function isDecodeResult(value: unknown): value is DecodeResult {
+  if (!isRecord(value)) return false;
   return (
-    isRecord(value) &&
     typeof value.headline === 'string' &&
     typeof value.true_intent === 'string' &&
-    typeof value.executive_takeaway === 'string' &&
-    isStringArray(value.red_flags) &&
-    isStringArray(value.green_flags)
+    typeof value.executive_summary === 'string' &&
+    Array.isArray(value.red_flags) &&
+    Array.isArray(value.green_flags)
   );
 }
 
-async function postToCheckout(body: Record<string, unknown>): Promise<unknown> {
+async function callCheckoutEndpoint(body: Record<string, unknown>): Promise<unknown> {
   const controller = new AbortController();
-  const timeoutId = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
   try {
-    const response = await fetch(CHECKOUT_FUNCTION_URL, {
+    const response = await fetch(`${SUPABASE_URL}/functions/v1/create-checkout`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
       signal: controller.signal,
     });
+
     const data: unknown = await response.json().catch(() => null);
 
     if (!response.ok) {
-      const serverMessage = isRecord(data) && typeof data.error === 'string' ? data.error : null;
-      throw new CheckoutError(serverMessage ?? 'Something went wrong. Please try again.');
+      const serverMsg = isRecord(data) && typeof data.error === 'string' ? data.error : '';
+      throw new CheckApiError(serverMsg || `Request failed (${response.status}). Please try again.`);
     }
+
     return data;
   } catch (err) {
-    if (err instanceof CheckoutError) throw err;
+    if (err instanceof CheckApiError) throw err;
     if (err instanceof DOMException && err.name === 'AbortError') {
-      throw new CheckoutError('The request took too long. Check your connection and try again.');
+      throw new CheckApiError('The request took too long. Check your connection and try again.');
     }
-    throw new CheckoutError('Network error. Check your connection and try again.');
+    throw new CheckApiError('Network error. Check your connection and try again.');
   } finally {
-    window.clearTimeout(timeoutId);
+    window.clearTimeout(timeout);
   }
 }
 
-export async function startCheckout(rawText: string): Promise<string> {
-  const data = await postToCheckout({
+export async function startVibeCheck(rawText: string): Promise<StartVibeCheckResult> {
+  const storedPass = getStoredPass();
+  savePendingDraft(rawText);
+
+  const data = await callCheckoutEndpoint({
     raw_text: rawText,
     return_origin: window.location.origin,
+    ...(storedPass ? { pass_session_id: storedPass.sessionId } : {}),
   });
 
-  if (!isRecord(data) || typeof data.checkout_url !== 'string') {
-    throw new CheckoutError('Checkout could not be started. Please try again.');
+  if (isRecord(data) && data.status === 'completed' && isDecodeResult(data.decode_result)) {
+    const creditsRemaining = typeof data.credits_remaining === 'number' ? data.credits_remaining : 0;
+    const stripeSessionId =
+      typeof data.stripe_session_id === 'string'
+        ? data.stripe_session_id
+        : storedPass?.sessionId || '';
+    saveStoredPass(stripeSessionId, creditsRemaining);
+    clearPendingDraft();
+
+    return {
+      kind: 'completed',
+      decode: data.decode_result,
+      creditsRemaining,
+      stripeSessionId,
+    };
   }
-  return data.checkout_url;
+
+  if (isRecord(data) && typeof data.checkout_url === 'string') {
+    if (storedPass) clearStoredPass();
+    return { kind: 'checkout', checkoutUrl: data.checkout_url };
+  }
+
+  throw new CheckApiError('Checkout could not be started. Please try again.');
 }
 
-export async function verifyUnlock(sessionUuid: string, stripeSessionId: string): Promise<UnlockStatus> {
-  const data = await postToCheckout({
+export async function verifyVibeCheck(jobId: string | null, sessionId: string): Promise<VerifyResult> {
+  const draftFallback = getPendingDraft();
+
+  const data = await callCheckoutEndpoint({
     action: 'verify',
-    session_uuid: sessionUuid,
-    stripe_session_id: stripeSessionId,
+    ...(jobId ? { job_id: jobId } : {}),
+    stripe_session_id: sessionId,
+    ...(draftFallback ? { raw_text: draftFallback } : {}),
   });
 
   if (isRecord(data) && data.status === 'pending') {
-    return { state: 'pending' };
+    return { status: 'pending' };
   }
-  if (isRecord(data) && data.status === 'unlocked' && isDecodeResult(data.decode_result)) {
+
+  if (isRecord(data) && data.status === 'completed' && isDecodeResult(data.decode_result)) {
+    const creditsRemaining = typeof data.credits_remaining === 'number' ? data.credits_remaining : 49;
+    const resolvedSessionId =
+      typeof data.stripe_session_id === 'string' ? data.stripe_session_id : sessionId;
+    saveStoredPass(resolvedSessionId, creditsRemaining);
+    clearPendingDraft();
+
     return {
-      state: 'unlocked',
+      status: 'completed',
       decode: data.decode_result,
-      creditsRemaining: typeof data.credits_remaining === 'number' ? data.credits_remaining : 0,
+      creditsRemaining,
+      stripeSessionId: resolvedSessionId,
     };
   }
-  throw new CheckoutError('We could not confirm your payment. Please try again.');
+
+  throw new CheckApiError('We could not confirm your payment yet. Please try again.');
 }
