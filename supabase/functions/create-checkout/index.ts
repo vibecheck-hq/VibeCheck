@@ -238,7 +238,7 @@ Deno.serve(async (req: Request) => {
     const safeOrigin =
       typeof body.return_origin === "string" && body.return_origin.startsWith("http")
         ? body.return_origin.replace(/\/$/, "")
-        : "https://vibecheck-hq.vercel.app";
+        : "https://vibecheck-hq.github.io/VibeCheck";
 
     if (!rawText) {
       return new Response(JSON.stringify({ error: "Please paste a message to decode." }), {

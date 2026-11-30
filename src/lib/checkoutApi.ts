@@ -190,7 +190,7 @@ export async function startCheckout(rawText: string): Promise<StartCheckoutResul
 
   const data = await callCheckoutEndpoint({
     raw_text: rawText,
-    return_origin: window.location.origin,
+    return_origin: new URL(".", window.location.href).href.slice(0, -1),
     ...(storedPass ? { pass_session_id: storedPass.stripeSessionId } : {}),
   });
 
