@@ -2,26 +2,32 @@
 <html lang="en" class="dark">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <link rel="manifest" href="./manifest.json" />
+    <link rel="apple-touch-icon" href="./icon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="description" content="VibeCheck decodes the subtext, intent, and tone behind ambiguous text messages." />
     <meta name="theme-color" content="#08090c" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="VibeCheck" />
 
     <meta property="og:type" content="website" />
     <meta property="og:title" content="VibeCheck" />
     <meta property="og:description" content="Decode the true intent behind any text message." />
-
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="VibeCheck" />
     <meta name="twitter:description" content="Decode the true intent behind any text message." />
 
     <title>VibeCheck</title>
-  <meta property="og:image" content="https://bolt.new/static/og_default.png">
-  <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:image" content="https://bolt.new/static/og_default.png">
-</head>
+    <script type="module" crossorigin src="./src/main.tsx"></script>
+    <script src="./install.js" defer></script>
+  </head>
   <body>
     <div id="root"></div>
-    <script type="module" src="/src/main.tsx"></script>
+    <script>
+      if ('serviceWorker' in navigator) {
+        window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js', { scope: './' }));
+      }
+    </script>
   </body>
 </html>

@@ -50,24 +50,12 @@ Deno.serve(async (req: Request) => {
       event = JSON.parse(body) as Stripe.Event;
     }
 
+    // Checkout fulfillment is handled by create-checkout when the customer returns;
+    // the webhook only acknowledges the signed event.
     if (event.type === "checkout.session.completed") {
       const session = event.data.object as Stripe.Checkout.Session;
-      if (session.payment_status === "paid" && session.id) {
-        await stripe.checkout.sessions.update(session.id, {
-          metadata: {
-            ...(session.metadata || {}),
-            webhook_confirmed: "true",
-          },
-        });
-
-        if (!verifyResp.ok) {
-          const errText = await verifyResp.text();
-          console.error("Webhook verify handoff failed:", verifyResp.status, errText);
-          return new Response(JSON.stringify({ error: "Verify handoff failed" }), {
-            status: 500,
-            headers: { ...corsHeaders, "Content-Type": "application/json" },
-          });
-        }
+      if (session.payment_status === "paid") {
+        console.log("Paid checkout completed:", session.id);
       }
     }
 
