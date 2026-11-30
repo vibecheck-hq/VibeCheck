@@ -188,7 +188,7 @@ export async function startCheckout(rawText: string): Promise<StartCheckoutResul
   const storedPass = getStoredPass();
   savePendingDraft(rawText);
 
-  const data = await postToCheckout({
+  const data = await callCheckoutEndpoint({
     raw_text: rawText,
     return_origin: window.location.origin,
     ...(storedPass ? { pass_session_id: storedPass.stripeSessionId } : {}),
@@ -222,7 +222,7 @@ export async function startCheckout(rawText: string): Promise<StartCheckoutResul
 export async function verifyUnlock(sessionUuid: string, stripeSessionId: string): Promise<UnlockStatus> {
   const draftFallback = getPendingDraft();
 
-  const data = await postToCheckout({
+  const data = await callCheckoutEndpoint({
     action: 'verify',
     session_uuid: sessionUuid,
     stripe_session_id: stripeSessionId,
