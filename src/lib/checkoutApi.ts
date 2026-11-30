@@ -1,4 +1,14 @@
-import { SUPABASE_URL } from '@/lib/config';
+import { SUPABASE_URL } from './config';
+
+export interface DecodePhraseSignal {
+  quote: string;
+  signal: string;
+}
+
+export interface DecodeReplyOption {
+  label: string;
+  text: string;
+}
 
 export interface DecodePhraseSignal {
   quote: string;
@@ -35,7 +45,14 @@ export type StartCheckoutResult =
   | { kind: 'unlocked'; decode: DecodeResult; creditsRemaining: number; stripeSessionId: string }
   | { kind: 'redirect'; checkoutUrl: string };
 
-export class CheckoutError extends Error {}
+export type VerifyResult =
+  | { status: 'pending' }
+  | {
+      status: 'completed';
+      decode: DecodeResult;
+      creditsRemaining: number;
+      stripeSessionId: string;
+    };
 
 const CHECKOUT_FUNCTION_URL = `${SUPABASE_URL}/functions/v1/create-checkout`;
 const REQUEST_TIMEOUT_MS = 35000;
@@ -125,47 +142,45 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-function isStringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((item) => typeof item === 'string');
-}
-
 function isDecodeResult(value: unknown): value is DecodeResult {
+  if (!isRecord(value)) return false;
   return (
-    isRecord(value) &&
     typeof value.headline === 'string' &&
     typeof value.true_intent === 'string' &&
-    typeof value.executive_takeaway === 'string' &&
-    isStringArray(value.red_flags) &&
-    isStringArray(value.green_flags)
+    typeof value.executive_summary === 'string' &&
+    Array.isArray(value.red_flags) &&
+    Array.isArray(value.green_flags)
   );
 }
 
-async function postToCheckout(body: Record<string, unknown>): Promise<unknown> {
+async function callCheckoutEndpoint(body: Record<string, unknown>): Promise<unknown> {
   const controller = new AbortController();
-  const timeoutId = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
   try {
-    const response = await fetch(CHECKOUT_FUNCTION_URL, {
+    const response = await fetch(`${SUPABASE_URL}/functions/v1/create-checkout`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
       signal: controller.signal,
     });
+
     const data: unknown = await response.json().catch(() => null);
 
     if (!response.ok) {
-      const serverMessage = isRecord(data) && typeof data.error === 'string' ? data.error : null;
-      throw new CheckoutError(serverMessage ?? 'Something went wrong. Please try again.');
+      const serverMsg = isRecord(data) && typeof data.error === 'string' ? data.error : '';
+      throw new CheckApiError(serverMsg || `Request failed (${response.status}). Please try again.`);
     }
+
     return data;
   } catch (err) {
-    if (err instanceof CheckoutError) throw err;
+    if (err instanceof CheckApiError) throw err;
     if (err instanceof DOMException && err.name === 'AbortError') {
-      throw new CheckoutError('The request took too long. Check your connection and try again.');
+      throw new CheckApiError('The request took too long. Check your connection and try again.');
     }
-    throw new CheckoutError('Network error. Check your connection and try again.');
+    throw new CheckApiError('Network error. Check your connection and try again.');
   } finally {
-    window.clearTimeout(timeoutId);
+    window.clearTimeout(timeout);
   }
 }
 
@@ -215,7 +230,7 @@ export async function verifyUnlock(sessionUuid: string, stripeSessionId: string)
   });
 
   if (isRecord(data) && data.status === 'pending') {
-    return { state: 'pending' };
+    return { status: 'pending' };
   }
   if (isRecord(data) && data.status === 'unlocked' && isDecodeResult(data.decode_result)) {
     const creditsRemaining = typeof data.credits_remaining === 'number' ? data.credits_remaining : 49;
@@ -225,11 +240,12 @@ export async function verifyUnlock(sessionUuid: string, stripeSessionId: string)
     clearPendingDraft();
 
     return {
-      state: 'unlocked',
+      status: 'completed',
       decode: data.decode_result,
       creditsRemaining,
       stripeSessionId: resolvedSessionId,
     };
   }
-  throw new CheckoutError('We could not confirm your payment. Please try again.');
+
+  throw new CheckApiError('We could not confirm your payment yet. Please try again.');
 }

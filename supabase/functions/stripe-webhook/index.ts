@@ -59,6 +59,15 @@ Deno.serve(async (req: Request) => {
             webhook_confirmed: "true",
           },
         });
+
+        if (!verifyResp.ok) {
+          const errText = await verifyResp.text();
+          console.error("Webhook verify handoff failed:", verifyResp.status, errText);
+          return new Response(JSON.stringify({ error: "Verify handoff failed" }), {
+            status: 500,
+            headers: { ...corsHeaders, "Content-Type": "application/json" },
+          });
+        }
       }
     }
 
