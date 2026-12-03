@@ -8,11 +8,19 @@ import { TelemetryTracker } from './stores/useTelemetryStore';
 
 function readUnlockParams(): { sessionUuid: string; stripeSessionId: string } | null {
   const params = new URLSearchParams(window.location.search);
-  const sessionUuid = params.get('session') || 'direct';
-  const stripeSessionId = params.get('cs') || params.get('session_id');
-  if (!stripeSessionId || stripeSessionId.includes('{CHECKOUT_SESSION_ID}')) {
+  const rawSession = params.get('session')?.trim() || '';
+  const rawCs = (params.get('cs') || params.get('session_id') || '').trim();
+
+  const stripeSessionId = rawCs || (rawSession.startsWith('cs_') ? rawSession : '');
+  if (
+    !stripeSessionId ||
+    !stripeSessionId.startsWith('cs_') ||
+    stripeSessionId.includes('{CHECKOUT_SESSION_ID}')
+  ) {
     return null;
   }
+
+  const sessionUuid = rawSession && !rawSession.startsWith('cs_') ? rawSession : 'direct';
   return { sessionUuid, stripeSessionId };
 }
 
