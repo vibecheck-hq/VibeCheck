@@ -282,7 +282,7 @@ async function callCheckoutEndpoint(body: Record<string, unknown>): Promise<unkn
           ? data.error.trim()
           : '';
       const retryable =
-        response.status === 408 || response.status === 429 || response.status >= 500;
+        response.status === 408 || response.status === 429 || response.status === 502 || response.status === 503 || response.status === 504;
       throw new CheckApiError(
         serverMsg || `Request failed (${response.status}). Please try again.`,
         { status: response.status, retryable },
