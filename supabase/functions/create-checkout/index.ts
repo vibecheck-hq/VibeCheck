@@ -3,6 +3,7 @@ import Stripe from "https://esm.sh/stripe@14.21.0?target=deno";
 const PASS_PRICE_PENCE = 199;
 const PASS_TOTAL_DECODES = 10;
 const LEGACY_PASS_TOTAL_DECODES = 50;
+const GEMINI_TIMEOUT_MS = 10_000;
 const GEMINI_MODELS = [
   "gemini-3.8-flash",
   "gemini-3.5-flash-lite",
@@ -196,7 +197,7 @@ async function decodeMessageWithAI(
 
   for (const model of GEMINI_MODELS) {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 12_000);
+    const timeout = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
     try {
       const generationConfig: Record<string, unknown> = {
         responseMimeType: "application/json",
@@ -268,46 +269,75 @@ function normalizeRecoveryCode(value: string): string {
   return code;
 }
 
-function passTotalDecodes(session: Stripe.Checkout.Session): number {
-  if (session.amount_total === 99) return LEGACY_PASS_TOTAL_DECODES;
-  const configured = Number(session.metadata?.decodes_total);
-  return Number.isInteger(configured) && configured > 0
-    ? configured
-    : PASS_TOTAL_DECODES;
+async function resolvePaymentIntent(
+  stripe: Stripe,
+  session: Stripe.Checkout.Session,
+): Promise<Stripe.PaymentIntent | null> {
+  if (typeof session.payment_intent === "string") {
+    return await stripe.paymentIntents.retrieve(session.payment_intent);
+  }
+  return session.payment_intent;
 }
 
-function recoveryCodeForSession(session: Stripe.Checkout.Session): string {
-  const candidate = session.metadata?.recovery_code || session.client_reference_id || "";
+function getSessionPassTotals(
+  session: Stripe.Checkout.Session,
+  paymentIntent: Stripe.PaymentIntent | null,
+): { total: number; used: number; recoveryCode: string } {
+  const piMeta = paymentIntent?.metadata ?? {};
+  const sessionMeta = session.metadata ?? {};
+  const configuredTotal = Number(piMeta.decodes_total || sessionMeta.decodes_total);
+  return {
+    total: Number.isNaN(configuredTotal)
+      ? (session.amount_total === 99 ? LEGACY_PASS_TOTAL_DECODES : PASS_TOTAL_DECODES)
+      : configuredTotal,
+    used: Math.max(
+      Number(piMeta.decodes_used) || 0,
+      Number(sessionMeta.decodes_used) || 0,
+      0,
+    ),
+    recoveryCode: piMeta.recovery_code || sessionMeta.recovery_code || "",
+  };
+}
+
+function recoveryCodeForSession(
+  session: Stripe.Checkout.Session,
+  paymentIntent: Stripe.PaymentIntent | null,
+): string {
+  const candidate = getSessionPassTotals(session, paymentIntent).recoveryCode ||
+    session.client_reference_id || "";
   return /^VC-[A-Z0-9]{4}-[A-Z0-9]{4}$/i.test(candidate)
     ? candidate.toUpperCase()
     : "";
 }
 
-function passState(session: Stripe.Checkout.Session): PassState {
-  const total = passTotalDecodes(session);
-  const used = Math.max(0, Number(session.metadata?.decodes_used) || 0);
+function passState(
+  session: Stripe.Checkout.Session,
+  paymentIntent: Stripe.PaymentIntent | null,
+): PassState {
+  const { total, used } = getSessionPassTotals(session, paymentIntent);
   return {
     stripeSessionId: session.id,
-    recoveryCode: recoveryCodeForSession(session),
+    recoveryCode: recoveryCodeForSession(session, paymentIntent),
     creditsRemaining: Math.max(0, total - used),
     creditsTotal: total,
   };
 }
 
-function metadataFor(session: Stripe.Checkout.Session): Record<string, string> {
-  return { ...(session.metadata ?? {}) };
-}
-
-async function updateDecodesUsed(
+async function consumeOneCredit(
   stripe: Stripe,
   session: Stripe.Checkout.Session,
-  used: number,
-): Promise<Stripe.Checkout.Session> {
-  return await stripe.checkout.sessions.update(session.id, {
+  paymentIntent: Stripe.PaymentIntent,
+): Promise<Stripe.PaymentIntent> {
+  const { total, used } = getSessionPassTotals(session, paymentIntent);
+  const finalRecoveryCode = recoveryCodeForSession(session, paymentIntent);
+  return await stripe.paymentIntents.update(paymentIntent.id, {
     metadata: {
-      ...metadataFor(session),
-      decodes_used: String(used),
-      decodes_total: String(passTotalDecodes(session)),
+      ...(paymentIntent.metadata ?? {}),
+      app: "vibecheck",
+      session_id: session.id,
+      decodes_total: String(total),
+      decodes_used: String(Math.min(total, used + 1)),
+      recovery_code: finalRecoveryCode,
     },
   });
 }
@@ -354,18 +384,17 @@ function validatedReturnUrl(value: string, allowedOrigins: Set<string>): string 
 async function decodeResponse(
   stripe: Stripe,
   session: Stripe.Checkout.Session,
+  paymentIntent: Stripe.PaymentIntent,
   rawText: string,
   geminiApiKey: string,
   headers: Headers,
 ): Promise<Response> {
   const result = await decodeMessageWithAI(rawText, geminiApiKey);
-  const total = passTotalDecodes(session);
-  const used = Math.max(0, Number(session.metadata?.decodes_used) || 0);
-  const updated = await updateDecodesUsed(stripe, session, Math.min(total, used + 1));
+  const updated = await consumeOneCredit(stripe, session, paymentIntent);
   return jsonResponse({
     mode: "decoded",
     result,
-    pass: passState(updated),
+    pass: passState(session, updated),
   }, 200, headers);
 }
 
@@ -424,11 +453,21 @@ Deno.serve(async (request: Request) => {
         client_reference_id: code,
         limit: 1,
       });
-      const session = result.data.find((item) =>
-        recoveryCodeForSession(item) === code && item.payment_status === "paid"
+      const listedSession = result.data.find((item) =>
+        (item.metadata?.recovery_code || item.client_reference_id || "").toUpperCase() === code &&
+        item.payment_status === "paid"
       );
-      if (!session) throw new HttpError("No paid pass was found for that recovery code.", 404);
-      return jsonResponse({ pass: passState(session) }, 200, headers);
+      if (!listedSession) {
+        throw new HttpError("No paid pass was found for that recovery code.", 404);
+      }
+      const session = await stripe.checkout.sessions.retrieve(listedSession.id, {
+        expand: ["payment_intent"],
+      });
+      const paymentIntent = await resolvePaymentIntent(stripe, session);
+      if (recoveryCodeForSession(session, paymentIntent) !== code) {
+        throw new HttpError("No paid pass was found for that recovery code.", 404);
+      }
+      return jsonResponse({ pass: passState(session, paymentIntent) }, 200, headers);
     }
 
     if (action === "verify") {
@@ -436,7 +475,10 @@ Deno.serve(async (request: Request) => {
       if (!sessionId.startsWith("cs_")) {
         throw new HttpError("A valid Stripe checkout session is required.", 400);
       }
-      const session = await stripe.checkout.sessions.retrieve(sessionId);
+      const session = await stripe.checkout.sessions.retrieve(sessionId, {
+        expand: ["payment_intent"],
+      });
+      const paymentIntent = await resolvePaymentIntent(stripe, session);
       const requestedUuid = asString(body.sessionUuid);
       if (
         requestedUuid &&
@@ -450,19 +492,26 @@ Deno.serve(async (request: Request) => {
       }
       const textToDecode = rawText || asString(session.metadata?.raw_text);
       if (!textToDecode) {
-        return jsonResponse({ status: "pass_ready", pass: passState(session) }, 200, headers);
+        return jsonResponse({
+          status: "pass_ready",
+          pass: passState(session, paymentIntent),
+        }, 200, headers);
       }
       if (!geminiApiKey) throw new Error("GEMINI_API_KEY is missing from Edge Function secrets.");
-      const used = Math.max(0, Number(session.metadata?.decodes_used) || 0);
+      const { used } = getSessionPassTotals(session, paymentIntent);
       if (used > 0) {
-        return jsonResponse({ status: "pass_ready", pass: passState(session) }, 200, headers);
+        return jsonResponse({
+          status: "pass_ready",
+          pass: passState(session, paymentIntent),
+        }, 200, headers);
       }
       const result = await decodeMessageWithAI(textToDecode, geminiApiKey);
-      const updated = await updateDecodesUsed(stripe, session, 1);
+      if (!paymentIntent) throw new Error("Paid checkout session has no payment intent.");
+      const updated = await consumeOneCredit(stripe, session, paymentIntent);
       return jsonResponse({
         status: "unlocked",
         result,
-        pass: passState(updated),
+        pass: passState(session, updated),
       }, 200, headers);
     }
 
@@ -473,10 +522,21 @@ Deno.serve(async (request: Request) => {
 
     const passSessionId = asString(body.passSessionId);
     if (passSessionId.startsWith("cs_")) {
-      const session = await stripe.checkout.sessions.retrieve(passSessionId);
-      const pass = passState(session);
+      const session = await stripe.checkout.sessions.retrieve(passSessionId, {
+        expand: ["payment_intent"],
+      });
+      const paymentIntent = await resolvePaymentIntent(stripe, session);
+      const pass = passState(session, paymentIntent);
       if (session.payment_status === "paid" && pass.creditsRemaining > 0) {
-        return await decodeResponse(stripe, session, rawText, geminiApiKey, headers);
+        if (!paymentIntent) throw new Error("Paid checkout session has no payment intent.");
+        return await decodeResponse(
+          stripe,
+          session,
+          paymentIntent,
+          rawText,
+          geminiApiKey,
+          headers,
+        );
       }
     }
 
