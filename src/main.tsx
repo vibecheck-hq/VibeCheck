@@ -1,47 +1,29 @@
-import { StrictMode } from 'react';
-import { createRoot } from 'react-dom/client';
-import App from './App.tsx';
-import './index.css';
+import { StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import App from "./App";
+import "./index.css";
+import { isInAppWebView } from "./lib/config";
 
-function isStripeReturnUrl(): boolean {
-  const params = new URLSearchParams(window.location.search);
-  return Boolean(params.get('session') || params.get('cs') || params.get('session_id'));
-}
+const params = new URLSearchParams(window.location.search);
+const isStripeReturn =
+  params.has("cs") || params.has("session_id") || params.has("session");
 
-const startedOnStripeReturn = isStripeReturnUrl();
-
-if (import.meta.env.PROD && 'serviceWorker' in navigator) {
-  window.addEventListener('load', () => {
-    const hadController = Boolean(navigator.serviceWorker.controller);
-    let reloading = false;
-
-    navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (!hadController || reloading || startedOnStripeReturn || isStripeReturnUrl()) return;
-      reloading = true;
-      window.location.reload();
-    });
-
-    const swUrl = `${import.meta.env.BASE_URL}sw.js`;
+if (
+  import.meta.env.PROD &&
+  "serviceWorker" in navigator &&
+  !isInAppWebView() &&
+  !isStripeReturn
+) {
+  window.addEventListener("load", () => {
     navigator.serviceWorker
-      .register(swUrl, {
-        scope: import.meta.env.BASE_URL,
-        updateViaCache: 'none',
-      })
-      .then((registration) => {
-        void registration.update();
-        document.addEventListener('visibilitychange', () => {
-          if (document.visibilityState === 'visible') {
-            void registration.update();
-          }
-        });
-      })
+      .register(`${import.meta.env.BASE_URL}sw.js`)
       .catch(() => {
-        // Ignore service worker registration errors
+        // Ignore SW registration failure
       });
   });
 }
 
-createRoot(document.getElementById('root')!).render(
+createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <App />
   </StrictMode>,
