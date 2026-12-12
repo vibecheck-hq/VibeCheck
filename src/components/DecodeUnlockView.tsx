@@ -1,88 +1,97 @@
-import { AlertCircle, CheckCircle2, Loader2, RotateCcw, Sparkles } from 'lucide-react';
-import { DecodeReport } from '@/components/DecodeReport';
-import { useUnlockPoll } from '@/hooks/useUnlockPoll';
+import React from "react";
+import { DecodeResult, PassState } from "../lib/checkoutApi";
+import { useUnlockPoll } from "../hooks/useUnlockPoll";
+import { DecodeReport } from "./DecodeReport";
 
 interface DecodeUnlockViewProps {
-  sessionUuid: string;
   stripeSessionId: string;
-  onCreditsUpdated: (credits: number) => void;
-  onReset: () => void;
+  sessionUuid: string;
+  onComplete: (pass: PassState, result: DecodeResult | null) => void;
+  onBack: () => void;
 }
 
-export function DecodeUnlockView({
-  sessionUuid,
+export const DecodeUnlockView: React.FC<DecodeUnlockViewProps> = ({
   stripeSessionId,
-  onCreditsUpdated,
-  onReset,
-}: DecodeUnlockViewProps) {
-  const { state, retry } = useUnlockPoll(sessionUuid, stripeSessionId, onCreditsUpdated);
+  sessionUuid,
+  onComplete,
+  onBack,
+}) => {
+  const { status, result, pass, error, retry } = useUnlockPoll(
+    stripeSessionId,
+    sessionUuid,
+    onComplete,
+  );
 
-  if (state.phase === 'unlocked') {
-    return (
-      <DecodeReport
-        decode={state.decode}
-        creditsRemaining={state.creditsRemaining}
-        onReset={onReset}
-      />
-    );
+  if (status === "unlocked" && result) {
+    return <DecodeReport result={result} pass={pass} onReset={onBack} />;
   }
 
-  if (state.phase === 'pass_ready') {
+  if (status === "pass_ready" && pass) {
     return (
-      <div className="flex flex-col items-center gap-4 rounded-3xl border border-[#00F5D4]/30 bg-[#00F5D4]/[0.06] p-6 text-center animate-in fade-in">
-        <CheckCircle2 className="h-9 w-9 text-[#00F5D4]" aria-hidden="true" />
-        <div className="flex flex-col gap-1">
-          <h2 className="text-xl font-extrabold text-[#F3F4F6]">50-Decode Pass unlocked</h2>
-          <p className="text-sm text-[#D1D5DB]">
-            {state.creditsRemaining} {state.creditsRemaining === 1 ? 'decode' : 'decodes'} ready on this device.
-          </p>
-        </div>
+      <section className="space-y-4 rounded-2xl border border-teal-400/35 bg-slate-900/80 p-6 text-center">
+        <p className="text-xs font-bold uppercase tracking-wider text-teal-300">
+          Pass Active
+        </p>
+        <h2 className="text-xl font-extrabold text-white">
+          {pass.creditsRemaining} decodes unlocked
+        </h2>
+        {pass.recoveryCode && (
+          <div className="rounded-xl border border-slate-700 bg-slate-950/80 p-3">
+            <p className="text-[11px] text-slate-400">
+              Save your cross-browser recovery code:
+            </p>
+            <p className="mt-1 font-mono text-base font-bold tracking-wider text-teal-300">
+              {pass.recoveryCode}
+            </p>
+          </div>
+        )}
         <button
           type="button"
-          onClick={onReset}
-          className="flex w-full items-center justify-center gap-2 rounded-2xl bg-[#00F5D4] px-5 py-3.5 text-sm font-semibold text-[#08090C] transition-all duration-200 hover:bg-[#33F7DD] active:scale-[0.98]"
+          onClick={onBack}
+          className="w-full rounded-xl bg-teal-400 px-5 py-3 text-sm font-bold text-slate-950 hover:bg-teal-300"
         >
-          <Sparkles className="h-4 w-4" aria-hidden="true" />
-          Decode a message now
+          Paste a message to decode
         </button>
-      </div>
+      </section>
     );
   }
 
-  if (state.phase === 'error') {
+  if (status === "error") {
     return (
-      <div
-        role="alert"
-        className="flex flex-col items-center gap-4 rounded-3xl border border-[#7F1D1D] bg-[#2A0F12] p-6 text-center animate-in fade-in"
-      >
-        <AlertCircle className="h-8 w-8 text-[#FCA5A5]" aria-hidden="true" />
-        <p className="text-sm leading-relaxed text-[#FECACA]">{state.message}</p>
-        <div className="flex w-full flex-col gap-2.5 sm:flex-row sm:justify-center">
+      <section className="space-y-4 rounded-2xl border border-rose-500/35 bg-slate-900/80 p-6 text-center">
+        <h2 className="text-lg font-bold text-white">
+          Payment confirmation paused
+        </h2>
+        <p className="text-sm text-rose-200">{error}</p>
+        <div className="flex flex-col gap-2 sm:flex-row sm:justify-center">
           <button
             type="button"
             onClick={retry}
-            className="flex items-center justify-center gap-2 rounded-xl bg-[#00F5D4] px-5 py-3 text-sm font-semibold text-[#08090C] transition-all duration-200 hover:bg-[#33F7DD] active:scale-[0.98]"
+            className="rounded-xl bg-teal-400 px-5 py-2.5 text-sm font-bold text-slate-950 hover:bg-teal-300"
           >
-            <RotateCcw className="h-4 w-4" aria-hidden="true" />
-            Try again
+            Try Again
           </button>
           <button
             type="button"
-            onClick={onReset}
-            className="flex items-center justify-center rounded-xl border border-white/15 px-5 py-3 text-sm font-semibold text-[#F3F4F6] transition-colors duration-200 hover:border-white/30"
+            onClick={onBack}
+            className="rounded-xl border border-slate-700 px-5 py-2.5 text-sm font-semibold text-slate-200 hover:bg-slate-800"
           >
             Back to VibeCheck
           </button>
         </div>
-      </div>
+      </section>
     );
   }
 
   return (
-    <div className="flex flex-col items-center gap-4 rounded-3xl border border-white/10 bg-white/[0.03] p-8 text-center animate-in fade-in">
-      <Loader2 className="h-8 w-8 animate-spin text-[#00F5D4]" aria-hidden="true" />
-      <p className="text-base font-semibold text-[#F3F4F6]">Confirming your payment</p>
-      <p className="text-sm text-[#9CA3AF]">This usually takes a few seconds.</p>
-    </div>
+    <section className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/80 p-8 text-center">
+      <div className="mx-auto h-8 w-8 animate-spin rounded-full border-2 border-teal-400 border-t-transparent" />
+      <h2 className="text-base font-bold text-white">
+        Confirming payment &amp; decoding subtext...
+      </h2>
+      <p className="text-xs text-slate-400">
+        Usually takes 3–8 seconds. Stay on this screen.
+      </p>
+    </section>
   );
-}
+};
