@@ -3,10 +3,10 @@ import Stripe from "https://esm.sh/stripe@14.21.0?target=deno";
 const PASS_PRICE_PENCE = 199;
 const PASS_TOTAL_DECODES = 10;
 const LEGACY_PASS_TOTAL_DECODES = 50;
+const GEMINI_TIMEOUT_MS = 22_000;
 const GEMINI_MODELS = [
   "gemini-3.8-flash",
-  "gemini-3.5-flash-lite",
-  "gemini-2.5-flash-lite",
+  "gemini-2.5-flash",
 ] as const;
 const RECOVERY_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const DEFAULT_ALLOWED_ORIGINS = ["https://vibecheck-hq.github.io"];
@@ -187,26 +187,27 @@ function modelPrompt(rawText: string): string {
   ].join("\n\n");
 }
 
-async function decodeMessageWithAI(
-  rawText: string,
+async function callGeminiJson(
+  model: string,
+  prompt: string,
   geminiApiKey: string,
-): Promise<DecodeResult> {
-  const prompt = modelPrompt(rawText);
-  const errors: string[] = [];
-
-  for (const model of GEMINI_MODELS) {
+  maxOutputTokens: number,
+): Promise<Response> {
+  const generationConfig: Record<string, unknown> = {
+    responseMimeType: "application/json",
+    temperature: 0.45,
+    maxOutputTokens,
+    thinkingConfig: model === "gemini-3.8-flash"
+      ? { thinkingLevel: "LOW" }
+      : { thinkingBudget: 0 },
+  };
+  const request = async (includeThinkingConfig: boolean): Promise<Response> => {
+    const config = { ...generationConfig };
+    if (!includeThinkingConfig) delete config.thinkingConfig;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 12_000);
+    const timeout = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
     try {
-      const generationConfig: Record<string, unknown> = {
-        responseMimeType: "application/json",
-        temperature: 0.45,
-      };
-      if (model === "gemini-3.8-flash") {
-        generationConfig.thinkingConfig = { thinkingLevel: "LOW" };
-      }
-
-      const response = await fetch(
+      return await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(geminiApiKey)}`,
         {
           method: "POST",
@@ -214,37 +215,106 @@ async function decodeMessageWithAI(
           signal: controller.signal,
           body: JSON.stringify({
             contents: [{ role: "user", parts: [{ text: prompt }] }],
-            generationConfig,
+            generationConfig: config,
           }),
         },
       );
-      if (!response.ok) {
-        errors.push(`${model} HTTP ${response.status}`);
-        continue;
-      }
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
+  const response = await request(true);
+  return response.status === 400 ? await request(false) : response;
+}
 
-      const payload = asRecord(await response.json());
-      const candidate = asRecord(
-        Array.isArray(payload.candidates) ? payload.candidates[0] : undefined,
-      );
-      const content = asRecord(candidate.content);
-      const parts = Array.isArray(content.parts) ? content.parts : [];
-      const text = parts
-        .map((part) => asRecord(part))
-        .filter((part) => !part.thought && typeof part.text === "string")
-        .map((part) => String(part.text))
-        .join("\n")
-        .trim();
-      if (!text) {
-        errors.push(`${model} returned no non-thought text`);
-        continue;
-      }
-      return sanitizeDecodeResult(parseModelJson(text));
+function responseText(payload: Record<string, unknown>): string {
+  const candidate = asRecord(
+    Array.isArray(payload.candidates) ? payload.candidates[0] : undefined,
+  );
+  const content = asRecord(candidate.content);
+  const parts = Array.isArray(content.parts) ? content.parts : [];
+  return parts
+    .map((part) => asRecord(part))
+    .filter((part) => !part.thought && typeof part.text === "string")
+    .map((part) => String(part.text))
+    .join("\n")
+    .trim();
+}
+
+async function availableFlashModel(geminiApiKey: string): Promise<string | null> {
+  const response = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(geminiApiKey)}`,
+  );
+  if (!response.ok) {
+    throw new Error(`Gemini model listing HTTP ${response.status}`);
+  }
+  const payload = asRecord(await response.json());
+  const models = Array.isArray(payload.models) ? payload.models : [];
+  const available = models.find((entry) => {
+    const model = asRecord(entry);
+    const name = typeof model.name === "string" ? model.name : "";
+    const methods = Array.isArray(model.supportedGenerationMethods)
+      ? model.supportedGenerationMethods
+      : [];
+    return name.toLowerCase().includes("flash") &&
+      methods.includes("generateContent");
+  });
+  const name = asRecord(available).name;
+  return typeof name === "string" ? name.replace(/^models\//, "") : null;
+}
+
+async function decodeMessageWithAI(
+  rawText: string,
+  geminiApiKey: string,
+  maxOutputTokens = 1200,
+): Promise<DecodeResult> {
+  const prompt = modelPrompt(rawText);
+  const errors: string[] = [];
+  let notFoundCount = 0;
+
+  const tryModel = async (model: string): Promise<DecodeResult | null> => {
+    const response = await callGeminiJson(
+      model,
+      prompt,
+      geminiApiKey,
+      maxOutputTokens,
+    );
+    if (!response.ok) {
+      errors.push(`${model} HTTP ${response.status}`);
+      if (response.status === 404) notFoundCount++;
+      return null;
+    }
+
+    const text = responseText(asRecord(await response.json()));
+    if (!text) {
+      errors.push(`${model} returned no non-thought text`);
+      return null;
+    }
+    return sanitizeDecodeResult(parseModelJson(text));
+  };
+
+  for (const model of GEMINI_MODELS) {
+    try {
+      const result = await tryModel(model);
+      if (result) return result;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       errors.push(`${model}: ${message}`);
-    } finally {
-      clearTimeout(timeout);
+    }
+  }
+
+  if (notFoundCount === GEMINI_MODELS.length) {
+    try {
+      const model = await availableFlashModel(geminiApiKey);
+      if (model) {
+        const result = await tryModel(model);
+        if (result) return result;
+      } else {
+        errors.push("Gemini model listing returned no generateContent-capable flash model");
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      errors.push(`Dynamic Gemini fallback: ${message}`);
     }
   }
 
@@ -268,46 +338,75 @@ function normalizeRecoveryCode(value: string): string {
   return code;
 }
 
-function passTotalDecodes(session: Stripe.Checkout.Session): number {
-  if (session.amount_total === 99) return LEGACY_PASS_TOTAL_DECODES;
-  const configured = Number(session.metadata?.decodes_total);
-  return Number.isInteger(configured) && configured > 0
-    ? configured
-    : PASS_TOTAL_DECODES;
+async function resolvePaymentIntent(
+  stripe: Stripe,
+  session: Stripe.Checkout.Session,
+): Promise<Stripe.PaymentIntent | null> {
+  if (typeof session.payment_intent === "string") {
+    return await stripe.paymentIntents.retrieve(session.payment_intent);
+  }
+  return session.payment_intent;
 }
 
-function recoveryCodeForSession(session: Stripe.Checkout.Session): string {
-  const candidate = session.metadata?.recovery_code || session.client_reference_id || "";
+function getSessionPassTotals(
+  session: Stripe.Checkout.Session,
+  paymentIntent: Stripe.PaymentIntent | null,
+): { total: number; used: number; recoveryCode: string } {
+  const piMeta = paymentIntent?.metadata ?? {};
+  const sessionMeta = session.metadata ?? {};
+  const configuredTotal = Number(piMeta.decodes_total || sessionMeta.decodes_total);
+  return {
+    total: Number.isNaN(configuredTotal)
+      ? (session.amount_total === 99 ? LEGACY_PASS_TOTAL_DECODES : PASS_TOTAL_DECODES)
+      : configuredTotal,
+    used: Math.max(
+      Number(piMeta.decodes_used) || 0,
+      Number(sessionMeta.decodes_used) || 0,
+      0,
+    ),
+    recoveryCode: piMeta.recovery_code || sessionMeta.recovery_code || "",
+  };
+}
+
+function recoveryCodeForSession(
+  session: Stripe.Checkout.Session,
+  paymentIntent: Stripe.PaymentIntent | null,
+): string {
+  const candidate = getSessionPassTotals(session, paymentIntent).recoveryCode ||
+    session.client_reference_id || "";
   return /^VC-[A-Z0-9]{4}-[A-Z0-9]{4}$/i.test(candidate)
     ? candidate.toUpperCase()
     : "";
 }
 
-function passState(session: Stripe.Checkout.Session): PassState {
-  const total = passTotalDecodes(session);
-  const used = Math.max(0, Number(session.metadata?.decodes_used) || 0);
+function passState(
+  session: Stripe.Checkout.Session,
+  paymentIntent: Stripe.PaymentIntent | null,
+): PassState {
+  const { total, used } = getSessionPassTotals(session, paymentIntent);
   return {
     stripeSessionId: session.id,
-    recoveryCode: recoveryCodeForSession(session),
+    recoveryCode: recoveryCodeForSession(session, paymentIntent),
     creditsRemaining: Math.max(0, total - used),
     creditsTotal: total,
   };
 }
 
-function metadataFor(session: Stripe.Checkout.Session): Record<string, string> {
-  return { ...(session.metadata ?? {}) };
-}
-
-async function updateDecodesUsed(
+async function consumeOneCredit(
   stripe: Stripe,
   session: Stripe.Checkout.Session,
-  used: number,
-): Promise<Stripe.Checkout.Session> {
-  return await stripe.checkout.sessions.update(session.id, {
+  paymentIntent: Stripe.PaymentIntent,
+): Promise<Stripe.PaymentIntent> {
+  const { total, used } = getSessionPassTotals(session, paymentIntent);
+  const finalRecoveryCode = recoveryCodeForSession(session, paymentIntent);
+  return await stripe.paymentIntents.update(paymentIntent.id, {
     metadata: {
-      ...metadataFor(session),
-      decodes_used: String(used),
-      decodes_total: String(passTotalDecodes(session)),
+      ...(paymentIntent.metadata ?? {}),
+      app: "vibecheck",
+      session_id: session.id,
+      decodes_total: String(total),
+      decodes_used: String(Math.min(total, used + 1)),
+      recovery_code: finalRecoveryCode,
     },
   });
 }
@@ -354,18 +453,17 @@ function validatedReturnUrl(value: string, allowedOrigins: Set<string>): string 
 async function decodeResponse(
   stripe: Stripe,
   session: Stripe.Checkout.Session,
+  paymentIntent: Stripe.PaymentIntent,
   rawText: string,
   geminiApiKey: string,
   headers: Headers,
 ): Promise<Response> {
   const result = await decodeMessageWithAI(rawText, geminiApiKey);
-  const total = passTotalDecodes(session);
-  const used = Math.max(0, Number(session.metadata?.decodes_used) || 0);
-  const updated = await updateDecodesUsed(stripe, session, Math.min(total, used + 1));
+  const updated = await consumeOneCredit(stripe, session, paymentIntent);
   return jsonResponse({
     mode: "decoded",
     result,
-    pass: passState(updated),
+    pass: passState(session, updated),
   }, 200, headers);
 }
 
@@ -404,7 +502,7 @@ Deno.serve(async (request: Request) => {
         throw new HttpError("Please paste a message with at least 6 characters.", 400);
       }
       if (!geminiApiKey) throw new Error("GEMINI_API_KEY is missing from Edge Function secrets.");
-      const result = await decodeMessageWithAI(rawText, geminiApiKey);
+      const result = await decodeMessageWithAI(rawText, geminiApiKey, 450);
       return jsonResponse({ teaser: teaserResult(result) }, 200, headers);
     }
 
@@ -424,11 +522,21 @@ Deno.serve(async (request: Request) => {
         client_reference_id: code,
         limit: 1,
       });
-      const session = result.data.find((item) =>
-        recoveryCodeForSession(item) === code && item.payment_status === "paid"
+      const listedSession = result.data.find((item) =>
+        (item.metadata?.recovery_code || item.client_reference_id || "").toUpperCase() === code &&
+        item.payment_status === "paid"
       );
-      if (!session) throw new HttpError("No paid pass was found for that recovery code.", 404);
-      return jsonResponse({ pass: passState(session) }, 200, headers);
+      if (!listedSession) {
+        throw new HttpError("No paid pass was found for that recovery code.", 404);
+      }
+      const session = await stripe.checkout.sessions.retrieve(listedSession.id, {
+        expand: ["payment_intent"],
+      });
+      const paymentIntent = await resolvePaymentIntent(stripe, session);
+      if (recoveryCodeForSession(session, paymentIntent) !== code) {
+        throw new HttpError("No paid pass was found for that recovery code.", 404);
+      }
+      return jsonResponse({ pass: passState(session, paymentIntent) }, 200, headers);
     }
 
     if (action === "verify") {
@@ -436,7 +544,10 @@ Deno.serve(async (request: Request) => {
       if (!sessionId.startsWith("cs_")) {
         throw new HttpError("A valid Stripe checkout session is required.", 400);
       }
-      const session = await stripe.checkout.sessions.retrieve(sessionId);
+      const session = await stripe.checkout.sessions.retrieve(sessionId, {
+        expand: ["payment_intent"],
+      });
+      const paymentIntent = await resolvePaymentIntent(stripe, session);
       const requestedUuid = asString(body.sessionUuid);
       if (
         requestedUuid &&
@@ -450,19 +561,26 @@ Deno.serve(async (request: Request) => {
       }
       const textToDecode = rawText || asString(session.metadata?.raw_text);
       if (!textToDecode) {
-        return jsonResponse({ status: "pass_ready", pass: passState(session) }, 200, headers);
+        return jsonResponse({
+          status: "pass_ready",
+          pass: passState(session, paymentIntent),
+        }, 200, headers);
       }
       if (!geminiApiKey) throw new Error("GEMINI_API_KEY is missing from Edge Function secrets.");
-      const used = Math.max(0, Number(session.metadata?.decodes_used) || 0);
+      const { used } = getSessionPassTotals(session, paymentIntent);
       if (used > 0) {
-        return jsonResponse({ status: "pass_ready", pass: passState(session) }, 200, headers);
+        return jsonResponse({
+          status: "pass_ready",
+          pass: passState(session, paymentIntent),
+        }, 200, headers);
       }
       const result = await decodeMessageWithAI(textToDecode, geminiApiKey);
-      const updated = await updateDecodesUsed(stripe, session, 1);
+      if (!paymentIntent) throw new Error("Paid checkout session has no payment intent.");
+      const updated = await consumeOneCredit(stripe, session, paymentIntent);
       return jsonResponse({
         status: "unlocked",
         result,
-        pass: passState(updated),
+        pass: passState(session, updated),
       }, 200, headers);
     }
 
@@ -473,10 +591,21 @@ Deno.serve(async (request: Request) => {
 
     const passSessionId = asString(body.passSessionId);
     if (passSessionId.startsWith("cs_")) {
-      const session = await stripe.checkout.sessions.retrieve(passSessionId);
-      const pass = passState(session);
+      const session = await stripe.checkout.sessions.retrieve(passSessionId, {
+        expand: ["payment_intent"],
+      });
+      const paymentIntent = await resolvePaymentIntent(stripe, session);
+      const pass = passState(session, paymentIntent);
       if (session.payment_status === "paid" && pass.creditsRemaining > 0) {
-        return await decodeResponse(stripe, session, rawText, geminiApiKey, headers);
+        if (!paymentIntent) throw new Error("Paid checkout session has no payment intent.");
+        return await decodeResponse(
+          stripe,
+          session,
+          paymentIntent,
+          rawText,
+          geminiApiKey,
+          headers,
+        );
       }
     }
 
