@@ -3,14 +3,36 @@ import Stripe from "https://esm.sh/stripe@14.21.0?target=deno";
 const PASS_PRICE_PENCE = 199;
 const PASS_TOTAL_DECODES = 10;
 const LEGACY_PASS_TOTAL_DECODES = 50;
-const GEMINI_TIMEOUT_MS = 22_000;
-const GEMINI_MODELS = [
-  "gemini-3.8-flash",
-  "gemini-2.5-flash",
-] as const;
+const GEMINI_TIMEOUT_MS = 14_000;
+const GEMINI_MODEL_DISCOVERY_TIMEOUT_MS = 4_000;
+const GEMINI_MODEL_CACHE_TTL_MS = 10 * 60 * 1000;
 const RECOVERY_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const DEFAULT_ALLOWED_ORIGINS = ["https://vibecheck-hq.github.io"];
 const DEFAULT_RETURN_ORIGIN = "https://vibecheck-hq.github.io/VibeCheck";
+const EXCLUDED_FLASH_MODEL_TERMS = [
+  "image",
+  "tts",
+  "audio",
+  "live",
+  "embedding",
+  "robotics",
+  "computer-use",
+  "customtools",
+];
+
+let geminiModelCache: { models: string[]; expiresAt: number } | null = null;
+let geminiModelDiscovery: Promise<string[]> | null = null;
+
+const FULL_DECODE_SYSTEM_PROMPT = [
+  "You are VibeCheck, a sharp UK-English subtext and interpersonal communications analyst.",
+  "Identify the actual context (work, friends, family, buying/selling, or dating); do not assume romance.",
+  "Read exact wording, leverage, omissions, qualifiers, and tone shifts. Be concrete and avoid generic filler.",
+  "Keep every field concise and sharp for a mobile screen:",
+  "- true_intent: exactly 2 crisp sentences.",
+  "- phrase_breakdown: 2-3 short items.",
+  "- red_flags and green_flags: 2-3 concise bullets each.",
+  "- reply_options: exactly 3 natural UK replies, each 1-2 short sentences.",
+].join("\n");
 
 interface PhraseSignal {
   phrase: string;
@@ -165,9 +187,7 @@ function parseModelJson(text: string): Record<string, unknown> {
 
 function modelPrompt(rawText: string): string {
   return [
-    "You are VibeCheck, a sharp UK-English subtext and interpersonal communications analyst.",
-    "Identify the actual context (work, friends, family, buying/selling, or dating); do not assume romance.",
-    "Read exact wording, leverage, omissions, qualifiers, and tone shifts. Be concrete and avoid generic filler.",
+    FULL_DECODE_SYSTEM_PROMPT,
     "Return only a JSON object with this schema:",
     JSON.stringify({
       headline: "A concise, specific verdict",
@@ -197,34 +217,41 @@ async function callGeminiJson(
     responseMimeType: "application/json",
     temperature: 0.45,
     maxOutputTokens,
-    thinkingConfig: model === "gemini-3.8-flash"
-      ? { thinkingLevel: "LOW" }
+    thinkingConfig: /^gemini-3(?:\.|-)/i.test(model)
+      ? { thinkingLevel: "MINIMAL" }
       : { thinkingBudget: 0 },
   };
-  const request = async (includeThinkingConfig: boolean): Promise<Response> => {
+  const request = async (
+    includeThinkingConfig: boolean,
+    signal: AbortSignal,
+  ): Promise<Response> => {
     const config = { ...generationConfig };
     if (!includeThinkingConfig) delete config.thinkingConfig;
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
-    try {
-      return await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(geminiApiKey)}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          signal: controller.signal,
-          body: JSON.stringify({
-            contents: [{ role: "user", parts: [{ text: prompt }] }],
-            generationConfig: config,
-          }),
-        },
-      );
-    } finally {
-      clearTimeout(timeout);
-    }
+    return await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(geminiApiKey)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal,
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: prompt }] }],
+          generationConfig: config,
+        }),
+      },
+    );
   };
-  const response = await request(true);
-  return response.status === 400 ? await request(false) : response;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
+  try {
+    const response = await request(true, controller.signal);
+    if (response.status !== 400) return response;
+
+    const errorBody = await response.clone().text();
+    if (!/thinking[\s_-]*config/i.test(errorBody)) return response;
+    return await request(false, controller.signal);
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 function responseText(payload: Record<string, unknown>): string {
@@ -241,36 +268,99 @@ function responseText(payload: Record<string, unknown>): string {
     .trim();
 }
 
-async function availableFlashModel(geminiApiKey: string): Promise<string | null> {
-  const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(geminiApiKey)}`,
-  );
-  if (!response.ok) {
-    throw new Error(`Gemini model listing HTTP ${response.status}`);
+function sortNewestFirst(models: string[]): string[] {
+  return [...models].sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+}
+
+function buildModelAttemptQueue(models: string[]): string[] {
+  const sorted = sortNewestFirst([...new Set(models)]);
+  const queue: string[] = [];
+  const add = (model: string | undefined) => {
+    if (model && !queue.includes(model) && queue.length < 3) queue.push(model);
+  };
+
+  add(sorted.find((model) => /-flash-lite(?:-|$)/i.test(model)));
+  add(sorted.find((model) => /^gemini-3\.8-flash(?:-|$)/i.test(model)));
+  add(sorted.find((model) => !queue.includes(model)));
+  for (const model of sorted) add(model);
+  return queue;
+}
+
+function availableFlashModels(geminiApiKey: string): Promise<string[]> {
+  if (geminiModelCache && geminiModelCache.expiresAt > Date.now()) {
+    return Promise.resolve(geminiModelCache.models);
   }
-  const payload = asRecord(await response.json());
-  const models = Array.isArray(payload.models) ? payload.models : [];
-  const available = models.find((entry) => {
-    const model = asRecord(entry);
-    const name = typeof model.name === "string" ? model.name : "";
-    const methods = Array.isArray(model.supportedGenerationMethods)
-      ? model.supportedGenerationMethods
-      : [];
-    return name.toLowerCase().includes("flash") &&
-      methods.includes("generateContent");
-  });
-  const name = asRecord(available).name;
-  return typeof name === "string" ? name.replace(/^models\//, "") : null;
+  if (geminiModelDiscovery) return geminiModelDiscovery;
+
+  geminiModelDiscovery = (async () => {
+    const controller = new AbortController();
+    const timeout = setTimeout(
+      () => controller.abort(),
+      GEMINI_MODEL_DISCOVERY_TIMEOUT_MS,
+    );
+    try {
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(geminiApiKey)}`,
+        { signal: controller.signal },
+      );
+      if (!response.ok) {
+        throw new Error(`Gemini model listing HTTP ${response.status}`);
+      }
+
+      const payload = asRecord(await response.json());
+      const entries = Array.isArray(payload.models) ? payload.models : [];
+      const models = entries.flatMap((entry) => {
+        const model = asRecord(entry);
+        const name = asString(model.name).replace(/^models\//i, "");
+        const normalizedName = name.toLowerCase();
+        const methods = Array.isArray(model.supportedGenerationMethods)
+          ? model.supportedGenerationMethods
+          : [];
+        return normalizedName.includes("flash") &&
+            !EXCLUDED_FLASH_MODEL_TERMS.some((term) => normalizedName.includes(term)) &&
+            methods.includes("generateContent")
+          ? [name]
+          : [];
+      });
+      const discoveredModels = sortNewestFirst([
+        ...new Map(models.map((model) => [model.toLowerCase(), model])).values(),
+      ]);
+      geminiModelCache = {
+        models: discoveredModels,
+        expiresAt: Date.now() + GEMINI_MODEL_CACHE_TTL_MS,
+      };
+      return discoveredModels;
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith("Gemini model listing HTTP")) {
+        throw error;
+      }
+      if (controller.signal.aborted) {
+        throw new Error("Gemini model listing timed out.");
+      }
+      throw new Error("Gemini model discovery failed.");
+    } finally {
+      clearTimeout(timeout);
+      geminiModelDiscovery = null;
+    }
+  })();
+  return geminiModelDiscovery;
 }
 
 async function decodeMessageWithAI(
   rawText: string,
   geminiApiKey: string,
-  maxOutputTokens = 1200,
+  maxOutputTokens = 1400,
 ): Promise<DecodeResult> {
   const prompt = modelPrompt(rawText);
   const errors: string[] = [];
-  let notFoundCount = 0;
+  let models: string[];
+  try {
+    models = buildModelAttemptQueue(await availableFlashModels(geminiApiKey));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    errors.push(`Model discovery: ${message}`);
+    models = ["gemini-3.8-flash"];
+  }
 
   const tryModel = async (model: string): Promise<DecodeResult | null> => {
     const response = await callGeminiJson(
@@ -281,7 +371,6 @@ async function decodeMessageWithAI(
     );
     if (!response.ok) {
       errors.push(`${model} HTTP ${response.status}`);
-      if (response.status === 404) notFoundCount++;
       return null;
     }
 
@@ -293,7 +382,7 @@ async function decodeMessageWithAI(
     return sanitizeDecodeResult(parseModelJson(text));
   };
 
-  for (const model of GEMINI_MODELS) {
+  for (const model of models) {
     try {
       const result = await tryModel(model);
       if (result) return result;
@@ -303,20 +392,7 @@ async function decodeMessageWithAI(
     }
   }
 
-  if (notFoundCount === GEMINI_MODELS.length) {
-    try {
-      const model = await availableFlashModel(geminiApiKey);
-      if (model) {
-        const result = await tryModel(model);
-        if (result) return result;
-      } else {
-        errors.push("Gemini model listing returned no generateContent-capable flash model");
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      errors.push(`Dynamic Gemini fallback: ${message}`);
-    }
-  }
+  if (!models.length) errors.push("Gemini model listing returned no text-capable flash models");
 
   console.error("All Gemini models failed:", errors.join(" | "));
   throw new Error(`AI decode failed after trying all models (${errors.join("; ")}).`);
@@ -496,6 +572,19 @@ Deno.serve(async (request: Request) => {
     const action = asString(body.action);
     const rawText = asString(body.rawText);
     const geminiApiKey = Deno.env.get("GEMINI_API_KEY")?.trim() ?? "";
+
+    if (action === "health") {
+      let discoveredModels: string[] = [];
+      if (geminiApiKey) {
+        try {
+          discoveredModels = await availableFlashModels(geminiApiKey);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          console.error("Gemini model health discovery failed:", message);
+        }
+      }
+      return jsonResponse({ ok: true, discoveredModels }, 200, headers);
+    }
 
     if (action === "teaser") {
       if (rawText.length < 6) {
