@@ -3,11 +3,10 @@ import Stripe from "https://esm.sh/stripe@14.21.0?target=deno";
 const PASS_PRICE_PENCE = 199;
 const PASS_TOTAL_DECODES = 10;
 const LEGACY_PASS_TOTAL_DECODES = 50;
-const GEMINI_TIMEOUT_MS = 10_000;
+const GEMINI_TIMEOUT_MS = 22_000;
 const GEMINI_MODELS = [
   "gemini-3.8-flash",
-  "gemini-3.5-flash-lite",
-  "gemini-2.5-flash-lite",
+  "gemini-2.5-flash",
 ] as const;
 const RECOVERY_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const DEFAULT_ALLOWED_ORIGINS = ["https://vibecheck-hq.github.io"];
@@ -188,26 +187,27 @@ function modelPrompt(rawText: string): string {
   ].join("\n\n");
 }
 
-async function decodeMessageWithAI(
-  rawText: string,
+async function callGeminiJson(
+  model: string,
+  prompt: string,
   geminiApiKey: string,
-): Promise<DecodeResult> {
-  const prompt = modelPrompt(rawText);
-  const errors: string[] = [];
-
-  for (const model of GEMINI_MODELS) {
+  maxOutputTokens: number,
+): Promise<Response> {
+  const generationConfig: Record<string, unknown> = {
+    responseMimeType: "application/json",
+    temperature: 0.45,
+    maxOutputTokens,
+    thinkingConfig: model === "gemini-3.8-flash"
+      ? { thinkingLevel: "LOW" }
+      : { thinkingBudget: 0 },
+  };
+  const request = async (includeThinkingConfig: boolean): Promise<Response> => {
+    const config = { ...generationConfig };
+    if (!includeThinkingConfig) delete config.thinkingConfig;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
     try {
-      const generationConfig: Record<string, unknown> = {
-        responseMimeType: "application/json",
-        temperature: 0.45,
-      };
-      if (model === "gemini-3.8-flash") {
-        generationConfig.thinkingConfig = { thinkingLevel: "LOW" };
-      }
-
-      const response = await fetch(
+      return await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(geminiApiKey)}`,
         {
           method: "POST",
@@ -215,37 +215,106 @@ async function decodeMessageWithAI(
           signal: controller.signal,
           body: JSON.stringify({
             contents: [{ role: "user", parts: [{ text: prompt }] }],
-            generationConfig,
+            generationConfig: config,
           }),
         },
       );
-      if (!response.ok) {
-        errors.push(`${model} HTTP ${response.status}`);
-        continue;
-      }
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
+  const response = await request(true);
+  return response.status === 400 ? await request(false) : response;
+}
 
-      const payload = asRecord(await response.json());
-      const candidate = asRecord(
-        Array.isArray(payload.candidates) ? payload.candidates[0] : undefined,
-      );
-      const content = asRecord(candidate.content);
-      const parts = Array.isArray(content.parts) ? content.parts : [];
-      const text = parts
-        .map((part) => asRecord(part))
-        .filter((part) => !part.thought && typeof part.text === "string")
-        .map((part) => String(part.text))
-        .join("\n")
-        .trim();
-      if (!text) {
-        errors.push(`${model} returned no non-thought text`);
-        continue;
-      }
-      return sanitizeDecodeResult(parseModelJson(text));
+function responseText(payload: Record<string, unknown>): string {
+  const candidate = asRecord(
+    Array.isArray(payload.candidates) ? payload.candidates[0] : undefined,
+  );
+  const content = asRecord(candidate.content);
+  const parts = Array.isArray(content.parts) ? content.parts : [];
+  return parts
+    .map((part) => asRecord(part))
+    .filter((part) => !part.thought && typeof part.text === "string")
+    .map((part) => String(part.text))
+    .join("\n")
+    .trim();
+}
+
+async function availableFlashModel(geminiApiKey: string): Promise<string | null> {
+  const response = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(geminiApiKey)}`,
+  );
+  if (!response.ok) {
+    throw new Error(`Gemini model listing HTTP ${response.status}`);
+  }
+  const payload = asRecord(await response.json());
+  const models = Array.isArray(payload.models) ? payload.models : [];
+  const available = models.find((entry) => {
+    const model = asRecord(entry);
+    const name = typeof model.name === "string" ? model.name : "";
+    const methods = Array.isArray(model.supportedGenerationMethods)
+      ? model.supportedGenerationMethods
+      : [];
+    return name.toLowerCase().includes("flash") &&
+      methods.includes("generateContent");
+  });
+  const name = asRecord(available).name;
+  return typeof name === "string" ? name.replace(/^models\//, "") : null;
+}
+
+async function decodeMessageWithAI(
+  rawText: string,
+  geminiApiKey: string,
+  maxOutputTokens = 1200,
+): Promise<DecodeResult> {
+  const prompt = modelPrompt(rawText);
+  const errors: string[] = [];
+  let notFoundCount = 0;
+
+  const tryModel = async (model: string): Promise<DecodeResult | null> => {
+    const response = await callGeminiJson(
+      model,
+      prompt,
+      geminiApiKey,
+      maxOutputTokens,
+    );
+    if (!response.ok) {
+      errors.push(`${model} HTTP ${response.status}`);
+      if (response.status === 404) notFoundCount++;
+      return null;
+    }
+
+    const text = responseText(asRecord(await response.json()));
+    if (!text) {
+      errors.push(`${model} returned no non-thought text`);
+      return null;
+    }
+    return sanitizeDecodeResult(parseModelJson(text));
+  };
+
+  for (const model of GEMINI_MODELS) {
+    try {
+      const result = await tryModel(model);
+      if (result) return result;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       errors.push(`${model}: ${message}`);
-    } finally {
-      clearTimeout(timeout);
+    }
+  }
+
+  if (notFoundCount === GEMINI_MODELS.length) {
+    try {
+      const model = await availableFlashModel(geminiApiKey);
+      if (model) {
+        const result = await tryModel(model);
+        if (result) return result;
+      } else {
+        errors.push("Gemini model listing returned no generateContent-capable flash model");
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      errors.push(`Dynamic Gemini fallback: ${message}`);
     }
   }
 
@@ -433,7 +502,7 @@ Deno.serve(async (request: Request) => {
         throw new HttpError("Please paste a message with at least 6 characters.", 400);
       }
       if (!geminiApiKey) throw new Error("GEMINI_API_KEY is missing from Edge Function secrets.");
-      const result = await decodeMessageWithAI(rawText, geminiApiKey);
+      const result = await decodeMessageWithAI(rawText, geminiApiKey, 450);
       return jsonResponse({ teaser: teaserResult(result) }, 200, headers);
     }
 
