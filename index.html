@@ -1,40 +1,67 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en-GB">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
-    <link rel="manifest" href="./manifest.json" />
-    <link rel="apple-touch-icon" href="./icon.svg" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="description" content="VibeCheck decodes the subtext, intent, and tone behind ambiguous text messages." />
-    <meta name="theme-color" content="#08090c" />
-    <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-title" content="VibeCheck" />
-    <script>
-      window.__deferredInstallPrompt = null;
-      window.addEventListener('beforeinstallprompt', function (event) {
-        event.preventDefault();
-        window.__deferredInstallPrompt = event;
-      });
-    </script>
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <title>VibeCheck — Decode What That Text Actually Means</title>
+    <meta
+      name="description"
+      content="Paste any ambiguous text, work email, or dating message. Get a free instant subtext preview, red & green flags, and 3 natural UK reply playbooks in seconds. Zero login."
+    />
+    <link rel="canonical" href="https://vibecheck-hq.github.io/VibeCheck/" />
+    <meta name="theme-color" content="#0E0F11" />
 
+    <!-- Open Graph -->
     <meta property="og:type" content="website" />
-    <meta property="og:title" content="VibeCheck" />
-    <meta property="og:description" content="Decode the true intent behind any text message." />
-    <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="VibeCheck" />
-    <meta name="twitter:description" content="Decode the true intent behind any text message." />
+    <meta property="og:site_name" content="VibeCheck by Choice" />
+    <meta property="og:url" content="https://vibecheck-hq.github.io/VibeCheck/" />
+    <meta
+      property="og:title"
+      content="VibeCheck — Decode What That Text Actually Means"
+    />
+    <meta
+      property="og:description"
+      content="Free instant subtext preview + full red flags, leverage read & 3 copy-ready UK replies. Zero login."
+    />
+    <meta
+      property="og:image"
+      content="https://vibecheck-hq.github.io/VibeCheck/icon-512.png"
+    />
+    <meta property="og:image:width" content="512" />
+    <meta property="og:image:height" content="512" />
 
-    <title>VibeCheck</title>
-    <script type="module" crossorigin src="./src/main.tsx"></script>
-    <script src="./install.js" defer></script>
+    <!-- Twitter / X -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta
+      name="twitter:title"
+      content="VibeCheck — Decode What That Text Actually Means"
+    />
+    <meta
+      name="twitter:description"
+      content="Paste a text. See the real intent, red & green flags, and 3 natural UK replies in 5 seconds."
+    />
+    <meta
+      name="twitter:image"
+      content="https://vibecheck-hq.github.io/VibeCheck/icon-512.png"
+    />
+
+    <link rel="manifest" href="./manifest.json" />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <link rel="apple-touch-icon" href="./icon-192.png" />
+
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap"
+      rel="stylesheet"
+    />
   </head>
-  <body>
+  <body class="bg-[#0E0F11] text-slate-100 antialiased selection:bg-teal-400/30">
     <div id="root"></div>
-    <script>
-      if ('serviceWorker' in navigator) {
-        window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js', { scope: './' }));
-      }
-    </script>
+    <script type="module" src="/src/main.tsx"></script>
+    <script defer src="./install.js"></script>
   </body>
 </html>
