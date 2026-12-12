@@ -1,115 +1,454 @@
-import { useState, useCallback } from 'react';
-import { Sparkles } from 'lucide-react';
-import { VibeCheckCheckoutButton } from './components/VibeCheckCheckoutButton';
-import { DecodeUnlockView } from './components/DecodeUnlockView';
-import { DecodeReport } from './components/DecodeReport';
-import { getStoredPass, type DecodeResult } from './lib/checkoutApi';
-import { TelemetryTracker } from './stores/useTelemetryStore';
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  buildCrossAppUrl,
+  captureUtmParams,
+  CHOICE_HUB_URL,
+  isInAppWebView,
+  PASS_PRICE_DISPLAY,
+  PASS_TOTAL_DECODES,
+  SIBLING_APPS,
+} from "./lib/config";
+import {
+  DecodeResult,
+  getPendingDraft,
+  getSavedPass,
+  PassState,
+  recoverPass,
+  requestTeaser,
+  TeaserResult,
+} from "./lib/checkoutApi";
+import { VibeCheckCheckoutButton } from "./components/VibeCheckCheckoutButton";
+import { DecodeReport } from "./components/DecodeReport";
+import { DecodeUnlockView } from "./components/DecodeUnlockView";
 
-function readUnlockParams(): { sessionUuid: string; stripeSessionId: string } | null {
-  const params = new URLSearchParams(window.location.search);
-  const rawSession = params.get('session')?.trim() || '';
-  const rawCs = (params.get('cs') || params.get('session_id') || '').trim();
-
-  const stripeSessionId = rawCs || (rawSession.startsWith('cs_') ? rawSession : '');
-  if (
-    !stripeSessionId ||
-    !stripeSessionId.startsWith('cs_') ||
-    stripeSessionId.includes('{CHECKOUT_SESSION_ID}')
-  ) {
-    return null;
-  }
-
-  const sessionUuid = rawSession && !rawSession.startsWith('cs_') ? rawSession : 'direct';
-  return { sessionUuid, stripeSessionId };
+interface UnlockQuery {
+  stripeSessionId: string;
+  sessionUuid: string;
 }
 
-export default function App() {
-  const [text, setText] = useState('');
-  const [unlockParams, setUnlockParams] = useState(readUnlockParams);
-  const [instantDecode, setInstantDecode] = useState<DecodeResult | null>(null);
-  const [creditsRemaining, setCreditsRemaining] = useState<number>(
-    () => getStoredPass()?.creditsRemaining ?? 0,
+function readInitialUrlState(): {
+  unlock: UnlockQuery | null;
+  cancelled: boolean;
+} {
+  if (typeof window === "undefined") {
+    return { unlock: null, cancelled: false };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const cs = (params.get("cs") || params.get("session_id") || "").trim();
+  const sessionParam = (params.get("session") || "").trim();
+  const cancelled = params.get("cancelled") === "1";
+
+  if (cs.startsWith("cs_")) {
+    return {
+      unlock: {
+        stripeSessionId: cs,
+        sessionUuid: sessionParam || "direct",
+      },
+      cancelled: false,
+    };
+  }
+  if (sessionParam.startsWith("cs_")) {
+    return {
+      unlock: {
+        stripeSessionId: sessionParam,
+        sessionUuid: "direct",
+      },
+      cancelled: false,
+    };
+  }
+  return { unlock: null, cancelled };
+}
+
+function stripQueryParams(): void {
+  if (typeof window === "undefined") return;
+  const cleanUrl = `${window.location.origin}${window.location.pathname}`;
+  window.history.replaceState({}, "", cleanUrl);
+}
+
+function createSessionUuid(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `vc-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+const SAMPLE_TEXTS = [
+  {
+    label: "Flaky dating text",
+    text: "Haha yeah I've just been super busy with work lately, definitely need to catch up soon though x",
+  },
+  {
+    label: "Work / client delay",
+    text: "Love the direction on this — let's circle back next month once Q1 budgets settle and see what makes sense.",
+  },
+];
+
+export const App: React.FC = () => {
+  const initial = useMemo(() => readInitialUrlState(), []);
+  const [sessionUuid] = useState<string>(() => createSessionUuid());
+  const [unlockQuery, setUnlockQuery] = useState<UnlockQuery | null>(
+    initial.unlock,
   );
-  const [telemetrySessionId] = useState(() => crypto.randomUUID());
+  const [cancelledNotice, setCancelledNotice] = useState<boolean>(
+    initial.cancelled,
+  );
+  const [rawText, setRawText] = useState<string>(() =>
+    initial.cancelled ? getPendingDraft() : "",
+  );
+  const [activePass, setActivePass] = useState<PassState | null>(() =>
+    getSavedPass(),
+  );
+  const [teaser, setTeaser] = useState<TeaserResult | null>(null);
+  const [teaserLoading, setTeaserLoading] = useState(false);
+  const [teaserError, setTeaserError] = useState<string | null>(null);
+  const [result, setResult] = useState<DecodeResult | null>(null);
 
-  const handleCreditsUpdated = useCallback((credits: number) => {
-    setCreditsRemaining(credits);
-  }, []);
+  const [showRecover, setShowRecover] = useState(false);
+  const [recoverInput, setRecoverInput] = useState("");
+  const [recoverLoading, setRecoverLoading] = useState(false);
+  const [recoverError, setRecoverError] = useState<string | null>(null);
 
-  const handleInstantDecode = useCallback((decode: DecodeResult, credits: number) => {
-    setInstantDecode(decode);
-    setCreditsRemaining(credits);
-  }, []);
+  const inWebView = useMemo(() => isInAppWebView(), []);
+
+  useEffect(() => {
+    captureUtmParams();
+    if (initial.cancelled) {
+      stripQueryParams();
+    }
+  }, [initial.cancelled]);
+
+  const handleUnlockComplete = useCallback(
+    (pass: PassState, unlockedResult: DecodeResult | null) => {
+      setActivePass(pass);
+      if (unlockedResult) {
+        setResult(unlockedResult);
+      }
+      stripQueryParams();
+    },
+    [],
+  );
 
   const handleReset = useCallback(() => {
-    window.history.replaceState({}, '', window.location.pathname);
-    setUnlockParams(null);
-    setInstantDecode(null);
-    setText('');
-    setCreditsRemaining(getStoredPass()?.creditsRemaining ?? 0);
+    stripQueryParams();
+    setUnlockQuery(null);
+    setResult(null);
+    setTeaser(null);
+    setTeaserError(null);
+    setRawText("");
+    setCancelledNotice(false);
+    setActivePass(getSavedPass());
   }, []);
 
+  async function handleFreePreview() {
+    if (teaserLoading || rawText.trim().length < 6) return;
+    setTeaserLoading(true);
+    setTeaserError(null);
+    setCancelledNotice(false);
+    try {
+      const preview = await requestTeaser(rawText);
+      setTeaser(preview);
+    } catch (err) {
+      setTeaserError(
+        err instanceof Error ? err.message : "Could not load free preview.",
+      );
+    } finally {
+      setTeaserLoading(false);
+    }
+  }
+
+  async function handleRecoverSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!recoverInput.trim() || recoverLoading) return;
+    setRecoverLoading(true);
+    setRecoverError(null);
+    try {
+      const restored = await recoverPass(recoverInput);
+      setActivePass(restored);
+      setShowRecover(false);
+      setRecoverInput("");
+    } catch (err) {
+      setRecoverError(
+        err instanceof Error ? err.message : "Could not restore pass.",
+      );
+    } finally {
+      setRecoverLoading(false);
+    }
+  }
+
   return (
-    <main className="min-h-screen bg-[#08090C] px-4 py-10 text-[#F3F4F6] flex items-center justify-center">
-      <TelemetryTracker sessionId={telemetrySessionId} activeText={text} />
-      <div className="w-full max-w-md flex flex-col gap-6">
-        <header className="flex flex-col items-center gap-3 text-center">
-          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[#00F5D4]/10 ring-1 ring-[#00F5D4]/30">
-            <Sparkles className="h-6 w-6 text-[#00F5D4]" aria-hidden="true" />
+    <div
+      className="min-h-screen bg-[#0E0F11] text-slate-100"
+      style={{
+        paddingTop: "max(16px, env(safe-area-inset-top, 0px))",
+        paddingBottom: "max(28px, env(safe-area-inset-bottom, 0px))",
+      }}
+    >
+      <div className="mx-auto flex w-full max-w-xl flex-col px-4">
+        {/* Top Bar (12 o'clock) */}
+        <header className="mb-5 flex items-center justify-between gap-2">
+          <a
+            href={buildCrossAppUrl(CHOICE_HUB_URL)}
+            className="inline-flex items-center gap-1.5 rounded-full border border-slate-800 bg-slate-900/80 px-3 py-1.5 text-xs font-semibold text-slate-300 hover:border-teal-400/50 hover:text-teal-300"
+          >
+            ← Choice
+          </a>
+
+          <div className="flex items-center gap-2">
+            {activePass ? (
+              <span className="rounded-full border border-teal-400/35 bg-teal-400/10 px-3 py-1 font-mono text-xs font-semibold text-teal-300">
+                {activePass.creditsRemaining} left
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowRecover((v) => !v);
+                  setRecoverError(null);
+                }}
+                className="rounded-full border border-slate-700 bg-slate-900/80 px-3 py-1 text-xs font-semibold text-slate-300 hover:border-teal-400/50 hover:text-teal-200"
+              >
+                Restore Pass
+              </button>
+            )}
           </div>
-          <h1 className="text-3xl font-extrabold tracking-tight">VibeCheck</h1>
-          <p className="text-sm text-[#9CA3AF]">
-            Paste a message. Get the true intent, red and green flags, and a reply playbook.
-          </p>
         </header>
 
-        {instantDecode ? (
-          <DecodeReport
-            decode={instantDecode}
-            creditsRemaining={creditsRemaining}
-            onReset={handleReset}
-          />
-        ) : unlockParams ? (
+        {/* Restore Pass Drawer */}
+        {showRecover && !activePass && (
+          <form
+            onSubmit={handleRecoverSubmit}
+            className="mb-5 space-y-2.5 rounded-2xl border border-slate-700 bg-slate-900/90 p-4"
+          >
+            <div className="flex items-center justify-between">
+              <p className="text-xs font-bold uppercase tracking-wider text-teal-300">
+                Restore Pass Across Browsers
+              </p>
+              <button
+                type="button"
+                onClick={() => setShowRecover(false)}
+                className="text-xs text-slate-400 hover:text-white"
+              >
+                Close
+              </button>
+            </div>
+            <p className="text-xs text-slate-400">
+              Enter your <span className="font-mono text-slate-200">VC-XXXX-XXXX</span>{" "}
+              recovery code to restore remaining decodes on this device.
+            </p>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={recoverInput}
+                onChange={(e) => setRecoverInput(e.target.value)}
+                placeholder="VC-7K4M-9P2X"
+                className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white placeholder:text-slate-500 focus:border-teal-400 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={recoverLoading || !recoverInput.trim()}
+                className="rounded-xl bg-teal-400 px-4 py-2 text-xs font-bold text-slate-950 disabled:opacity-45"
+              >
+                {recoverLoading ? "Checking..." : "Restore"}
+              </button>
+            </div>
+            {recoverError && (
+              <p className="text-xs text-rose-300">{recoverError}</p>
+            )}
+          </form>
+        )}
+
+        {/* Main Content */}
+        {unlockQuery && !result ? (
           <DecodeUnlockView
-            sessionUuid={unlockParams.sessionUuid}
-            stripeSessionId={unlockParams.stripeSessionId}
-            onCreditsUpdated={handleCreditsUpdated}
+            stripeSessionId={unlockQuery.stripeSessionId}
+            sessionUuid={unlockQuery.sessionUuid}
+            onComplete={handleUnlockComplete}
+            onBack={handleReset}
+          />
+        ) : result ? (
+          <DecodeReport
+            result={result}
+            pass={activePass}
             onReset={handleReset}
           />
         ) : (
-          <div className="flex flex-col gap-4 rounded-3xl border border-white/10 bg-white/[0.03] p-5 backdrop-blur animate-in fade-in">
-            {creditsRemaining > 0 && (
-              <div className="flex items-center justify-between rounded-xl border border-[#00F5D4]/30 bg-[#00F5D4]/10 px-4 py-2 text-xs font-semibold text-[#00F5D4]">
-                <span>Active 50-Decode Pass</span>
-                <span>{creditsRemaining} remaining</span>
+          <main className="space-y-5">
+            <div className="space-y-1.5 text-center">
+              <h1 className="text-3xl font-extrabold tracking-tight text-white">
+                VibeCheck
+              </h1>
+              <p className="text-sm text-slate-300">
+                Paste a message. Get the true intent, red &amp; green flags, and
+                3 natural UK replies.
+              </p>
+            </div>
+
+            {cancelledNotice && (
+              <div className="rounded-xl border border-amber-400/35 bg-amber-950/35 px-3.5 py-2.5 text-xs text-amber-200">
+                Checkout cancelled — your message is still below whenever you’re
+                ready.
               </div>
             )}
-            <label htmlFor="message-input" className="text-sm font-medium text-[#D1D5DB]">
-              The message you want decoded
-            </label>
-            <textarea
-              id="message-input"
-              value={text}
-              onChange={(e) => setText(e.target.value)}
-              rows={6}
-              placeholder="Paste a negotiation text, mate's message, client email, or dating text..."
-              className="w-full resize-none rounded-2xl border border-white/10 bg-[#0E1015] px-4 py-3 text-base text-[#F3F4F6] placeholder:text-[#4B5563] outline-none transition-colors duration-200 focus:border-[#00F5D4]/60 focus:ring-2 focus:ring-[#00F5D4]/20"
-            />
+
+            {/* Input Box */}
+            <section className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-4 shadow-xl">
+              <textarea
+                rows={5}
+                maxLength={2500}
+                value={rawText}
+                onChange={(e) => {
+                  setRawText(e.target.value);
+                  if (teaser) setTeaser(null);
+                  if (teaserError) setTeaserError(null);
+                }}
+                placeholder="Paste a dating text, flaky mate's reply, client email, or negotiation message..."
+                className="w-full resize-none rounded-xl border border-slate-800 bg-slate-950/90 p-3.5 text-sm leading-relaxed text-slate-100 placeholder:text-slate-500 focus:border-teal-400/70 focus:outline-none"
+              />
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap gap-1.5">
+                  {SAMPLE_TEXTS.map((sample) => (
+                    <button
+                      key={sample.label}
+                      type="button"
+                      onClick={() => {
+                        setRawText(sample.text);
+                        setTeaser(null);
+                        setTeaserError(null);
+                      }}
+                      className="rounded-lg border border-slate-800 bg-slate-950/80 px-2.5 py-1 text-[11px] font-medium text-slate-400 hover:border-slate-600 hover:text-slate-200"
+                    >
+                      Try: {sample.label}
+                    </button>
+                  ))}
+                </div>
+                <span className="font-mono text-[11px] text-slate-500">
+                  {rawText.length}/2500
+                </span>
+              </div>
+
+              {/* Free Teaser CTA (shown when user has no active pass yet) */}
+              {!activePass && !teaser && (
+                <button
+                  type="button"
+                  onClick={handleFreePreview}
+                  disabled={teaserLoading || rawText.trim().length < 6}
+                  className="w-full rounded-xl border border-teal-400/50 bg-teal-400/12 px-5 py-3 text-sm font-bold text-teal-200 transition hover:bg-teal-400/20 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  {teaserLoading
+                    ? "Scanning subtext..."
+                    : "Get Free Instant Preview (No Card Needed)"}
+                </button>
+              )}
+
+              {teaserError && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-rose-500/40 bg-rose-950/50 px-3.5 py-2.5 text-xs text-rose-200"
+                >
+                  {teaserError}
+                </div>
+              )}
+            </section>
+
+            {/* Free Teaser Card + Blurred Paywall */}
+            {teaser && !activePass && (
+              <section className="space-y-4 rounded-2xl border border-teal-400/35 bg-slate-900/85 p-5 shadow-xl">
+                <div className="flex items-center justify-between">
+                  <span className="rounded-full bg-teal-400/15 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wider text-teal-300">
+                    Free Preview
+                  </span>
+                  <span className="text-[11px] text-slate-400">
+                    Full read locked below
+                  </span>
+                </div>
+
+                <h2 className="text-lg font-extrabold text-white">
+                  {teaser.headline}
+                </h2>
+                <p className="text-sm leading-relaxed text-slate-300">
+                  {teaser.context_read}
+                </p>
+
+                <div className="rounded-xl border border-rose-500/30 bg-rose-950/25 p-3.5">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-rose-300">
+                    Red Flag #1 of {teaser.locked_counts.redFlagsTotal}
+                  </p>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-100">
+                    {teaser.red_flag_preview}
+                  </p>
+                </div>
+
+                {/* Blurred Locked Preview */}
+                <div className="relative overflow-hidden rounded-xl border border-slate-800 bg-slate-950/80 p-4">
+                  <div
+                    aria-hidden="true"
+                    className="select-none space-y-2 blur-sm opacity-55"
+                  >
+                    <p className="text-xs font-bold text-teal-300">
+                      TRUE INTENT &amp; LEVERAGE PLAYBOOK
+                    </p>
+                    <p className="text-xs text-slate-300">
+                      They are keeping the door warm while avoiding commitment so
+                      the burden of chasing stays on you.
+                    </p>
+                    <p className="text-xs text-slate-300">
+                      Direct reply: “No worries, give me a shout when your week
+                      clears up.”
+                    </p>
+                  </div>
+                  <div className="mt-3 rounded-lg bg-slate-900/95 px-3 py-2 text-center text-xs font-semibold text-teal-200">
+                    Locked: True Intent · {teaser.locked_counts.phrasesTotal}{" "}
+                    Phrase Signals · {teaser.locked_counts.greenFlagsTotal} Green
+                    Flags · 3 Copy-Ready UK Replies
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {/* Primary Paid / Pass Decode CTA */}
             <VibeCheckCheckoutButton
-              text={text}
-              price="99p"
-              creditsRemaining={creditsRemaining}
-              onInstantDecode={handleInstantDecode}
+              rawText={rawText}
+              sessionUuid={sessionUuid}
+              activePass={activePass}
+              hasTeaser={Boolean(teaser)}
+              onDecoded={(decoded, pass) => {
+                setActivePass(pass);
+                setResult(decoded);
+              }}
             />
-            <p className="text-center text-xs text-[#6B7280]">
-              {creditsRemaining > 0
-                ? 'Uses 1 credit from your unlocked pass — no extra charge.'
-                : 'One-time 99p payment for 50 decodes. No subscription.'}
-            </p>
-          </div>
+
+            {inWebView && !activePass && (
+              <p className="text-center text-[11px] text-slate-500">
+                Using Instagram/TikTok browser? Your{" "}
+                <span className="font-mono text-slate-400">VC-XXXX-XXXX</span>{" "}
+                code lets you restore your {PASS_TOTAL_DECODES}-decode pass (
+                {PASS_PRICE_DISPLAY}) in Chrome or Safari anytime.
+              </p>
+            )}
+
+            {/* Cross-App Discovery Strip */}
+            <footer className="border-t border-slate-800/80 pt-4">
+              <p className="mb-2 text-center text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                Built in Bristol · Part of Choice
+              </p>
+              <div className="flex flex-wrap justify-center gap-2">
+                {SIBLING_APPS.map((app) => (
+                  <a
+                    key={app.name}
+                    href={buildCrossAppUrl(app.url)}
+                    className="rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-1.5 text-xs font-medium text-slate-300 hover:border-teal-400/50 hover:text-teal-300"
+                  >
+                    {app.name}
+                  </a>
+                ))}
+              </div>
+            </footer>
+          </main>
         )}
       </div>
-    </main>
+    </div>
   );
-}
+};
+
+export default App;
