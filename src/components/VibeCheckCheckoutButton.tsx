@@ -1,78 +1,84 @@
-import { useState } from 'react';
-import { AlertCircle, Loader2, Lock, Sparkles } from 'lucide-react';
-import { startCheckout, type DecodeResult } from '@/lib/checkoutApi';
+import React, { useState } from "react";
+import { PASS_PRICE_DISPLAY, PASS_TOTAL_DECODES } from "../lib/config";
+import {
+  DecodeResult,
+  PassState,
+  startCheckout,
+} from "../lib/checkoutApi";
 
 interface VibeCheckCheckoutButtonProps {
-  text: string;
-  price: string;
-  creditsRemaining: number;
-  onInstantDecode: (decode: DecodeResult, creditsRemaining: number) => void;
+  rawText: string;
+  sessionUuid: string;
+  activePass: PassState | null;
+  hasTeaser: boolean;
+  onDecoded: (result: DecodeResult, pass: PassState) => void;
 }
 
-export function VibeCheckCheckoutButton({
-  text,
-  price,
-  creditsRemaining,
-  onInstantDecode,
-}: VibeCheckCheckoutButtonProps) {
-  const [isLoading, setIsLoading] = useState(false);
-  const [errorMessage, setErrorMessage] = useState('');
-  const trimmed = text.trim();
-  const hasPass = creditsRemaining > 0;
-  const isDisabled = trimmed.length === 0 || isLoading;
+export const VibeCheckCheckoutButton: React.FC<
+  VibeCheckCheckoutButtonProps
+> = ({ rawText, sessionUuid, activePass, hasTeaser, onDecoded }) => {
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  async function handleUnlock() {
-    setIsLoading(true);
-    setErrorMessage('');
+  const disabled = loading || rawText.trim().length < 6;
+
+  async function handleClick() {
+    if (disabled) return;
+    setLoading(true);
+    setError(null);
     try {
-      const result = await startCheckout(trimmed);
-      if (result.kind === 'unlocked') {
-        onInstantDecode(result.decode, result.creditsRemaining);
-        setIsLoading(false);
+      const response = await startCheckout(rawText, sessionUuid);
+      if (response.mode === "decoded") {
+        onDecoded(response.result, response.pass);
         return;
       }
-      window.location.href = result.checkoutUrl;
+      window.location.href = response.checkoutUrl;
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Something went wrong. Please try again.');
-      setIsLoading(false);
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Something went wrong. Please try again.",
+      );
+    } finally {
+      setLoading(false);
     }
   }
 
+  const label = loading
+    ? activePass
+      ? "Decoding subtext..."
+      : "Opening secure checkout..."
+    : activePass
+      ? `Decode full message (1 of ${activePass.creditsRemaining} left)`
+      : hasTeaser
+        ? `Unlock Full Read + ${PASS_TOTAL_DECODES} Decodes — ${PASS_PRICE_DISPLAY}`
+        : `Unlock ${PASS_TOTAL_DECODES} Full Decodes — ${PASS_PRICE_DISPLAY}`;
+
   return (
-    <div className="flex flex-col gap-3">
+    <div className="space-y-2.5">
       <button
         type="button"
-        onClick={handleUnlock}
-        disabled={isDisabled}
-        className="group flex w-full items-center justify-center gap-2 rounded-2xl bg-[#00F5D4] px-6 py-4 text-base font-semibold text-[#08090C] shadow-[0_8px_30px_rgba(0,245,212,0.25)] transition-all duration-200 ease-out hover:-translate-y-0.5 hover:bg-[#33F7DD] active:translate-y-0 active:scale-[0.98] disabled:cursor-not-allowed disabled:bg-[#1F2937] disabled:text-[#6B7280] disabled:shadow-none"
+        onClick={handleClick}
+        disabled={disabled}
+        className="w-full rounded-xl bg-teal-400 px-5 py-3.5 text-sm font-bold text-slate-950 shadow-lg shadow-teal-500/20 transition hover:bg-teal-300 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-45"
       >
-        {isLoading ? (
-          <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
-        ) : hasPass ? (
-          <Sparkles className="h-5 w-5 transition-transform duration-200 group-hover:scale-110" aria-hidden="true" />
-        ) : (
-          <Lock className="h-5 w-5 transition-transform duration-200 group-hover:scale-110" aria-hidden="true" />
-        )}
-        <span>
-          {isLoading
-            ? hasPass
-              ? 'Decoding subtext...'
-              : 'Opening secure checkout...'
-            : hasPass
-              ? `Decode message (${creditsRemaining} ${creditsRemaining === 1 ? 'decode' : 'decodes'} left)`
-              : `Unlock 50 decodes for ${price}`}
-        </span>
+        {label}
       </button>
 
-      {errorMessage && (
+      {error && (
         <div
           role="alert"
-          className="flex items-start gap-2 rounded-xl border border-[#7F1D1D] bg-[#2A0F12] px-4 py-3 text-sm text-[#FCA5A5] animate-in fade-in"
+          className="rounded-xl border border-rose-500/40 bg-rose-950/50 px-3.5 py-2.5 text-xs text-rose-200"
         >
-          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>{errorMessage}</span>
+          {error}
         </div>
       )}
+
+      <p className="text-center text-xs text-slate-400">
+        {activePass
+          ? "Active pass detected — no extra charge."
+          : `One-time ${PASS_PRICE_DISPLAY} payment for ${PASS_TOTAL_DECODES} decodes · No subscription · Works on any browser with your recovery code.`}
+      </p>
     </div>
   );
-}
+};
