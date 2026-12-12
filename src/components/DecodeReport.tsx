@@ -1,156 +1,444 @@
-import { useState } from 'react';
-import {
-  AlertTriangle,
-  Check,
-  CheckCircle2,
-  Copy,
-  Eye,
-  MessageCircle,
-  MessageSquare,
-  RotateCcw,
-  Target,
-} from 'lucide-react';
-import type { DecodeResult } from '@/lib/checkoutApi';
+import React, { useState } from "react";
+import { DecodeResult, PassState } from "../lib/checkoutApi";
+import { buildCrossAppUrl, SIBLING_APPS } from "../lib/config";
 
 interface DecodeReportProps {
-  decode: DecodeResult;
-  creditsRemaining: number;
+  result: DecodeResult;
+  pass: PassState | null;
   onReset: () => void;
 }
 
-function FlagList({ title, items, tone }: { title: string; items: string[]; tone: 'red' | 'green' }) {
-  const Icon = tone === 'red' ? AlertTriangle : CheckCircle2;
-  const toneClass = tone === 'red' ? 'text-[#FCA5A5]' : 'text-[#6EE7B7]';
+function wrapCanvasLines(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+  maxLines: number,
+): string[] {
+  const words = text.trim().split(/\s+/);
+  const lines: string[] = [];
+  let current = "";
 
-  return (
-    <section className="flex flex-col gap-3 rounded-2xl border border-white/10 bg-white/[0.03] p-4">
-      <h3 className={`flex items-center gap-2 text-sm font-semibold ${toneClass}`}>
-        <Icon className="h-4 w-4" aria-hidden="true" />
-        {title}
-      </h3>
-      <ul className="flex flex-col gap-2 text-sm leading-relaxed text-[#D1D5DB]">
-        {items.map((item, idx) => (
-          <li key={idx} className="flex gap-2">
-            <span className={`mt-2 h-1.5 w-1.5 shrink-0 rounded-full ${tone === 'red' ? 'bg-[#F87171]' : 'bg-[#34D399]'}`} />
-            <span>{item}</span>
-          </li>
-        ))}
-      </ul>
-    </section>
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (ctx.measureText(candidate).width <= maxWidth) {
+      current = candidate;
+    } else {
+      if (current) lines.push(current);
+      current = word;
+      if (lines.length === maxLines - 1) break;
+    }
+  }
+  if (current && lines.length < maxLines) {
+    lines.push(current);
+  }
+  return lines;
+}
+
+async function generateStoryCardBlob(result: DecodeResult): Promise<Blob | null> {
+  const canvas = document.createElement("canvas");
+  canvas.width = 1080;
+  canvas.height = 1920;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+
+  // Dark slate base + mint glow
+  ctx.fillStyle = "#0E0F11";
+  ctx.fillRect(0, 0, 1080, 1920);
+
+  const glow = ctx.createRadialGradient(540, 260, 40, 540, 260, 760);
+  glow.addColorStop(0, "rgba(45, 212, 191, 0.20)");
+  glow.addColorStop(1, "rgba(14, 15, 17, 0)");
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, 1080, 1920);
+
+  // Outer card frame
+  ctx.strokeStyle = "rgba(148, 163, 184, 0.22)";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.roundRect(64, 140, 952, 1620, 44);
+  ctx.fillStyle = "rgba(18, 22, 28, 0.92)";
+  ctx.fill();
+  ctx.stroke();
+
+  let y = 240;
+
+  // Top badge
+  ctx.fillStyle = "#2DD4BF";
+  ctx.font = "700 32px Inter, system-ui, sans-serif";
+  ctx.fillText("VIBECHECK  ·  SUBTEXT VERDICT", 120, y);
+  y += 96;
+
+  // Headline
+  ctx.fillStyle = "#F8FAFC";
+  ctx.font = "800 66px Inter, system-ui, sans-serif";
+  for (const line of wrapCanvasLines(ctx, result.headline, 840, 3)) {
+    ctx.fillText(line, 120, y);
+    y += 82;
+  }
+  y += 28;
+
+  // Context read
+  if (result.context_read) {
+    ctx.fillStyle = "#CBD5E1";
+    ctx.font = "500 36px Inter, system-ui, sans-serif";
+    for (const line of wrapCanvasLines(ctx, result.context_read, 840, 4)) {
+      ctx.fillText(line, 120, y);
+      y += 50;
+    }
+    y += 40;
+  }
+
+  // Red flags
+  const topRed = result.red_flags.slice(0, 2);
+  if (topRed.length > 0) {
+    ctx.fillStyle = "#FB7185";
+    ctx.font = "700 30px Inter, system-ui, sans-serif";
+    ctx.fillText("RED FLAGS", 120, y);
+    y += 52;
+    ctx.fillStyle = "#F1F5F9";
+    ctx.font = "500 34px Inter, system-ui, sans-serif";
+    for (const flag of topRed) {
+      for (const line of wrapCanvasLines(ctx, `• ${flag}`, 840, 3)) {
+        ctx.fillText(line, 120, y);
+        y += 46;
+      }
+      y += 18;
+    }
+    y += 24;
+  }
+
+  // Top green flag
+  const topGreen = result.green_flags[0];
+  if (topGreen) {
+    ctx.fillStyle = "#34D399";
+    ctx.font = "700 30px Inter, system-ui, sans-serif";
+    ctx.fillText("GREEN FLAG", 120, y);
+    y += 52;
+    ctx.fillStyle = "#F1F5F9";
+    ctx.font = "500 34px Inter, system-ui, sans-serif";
+    for (const line of wrapCanvasLines(ctx, `• ${topGreen}`, 840, 3)) {
+      ctx.fillText(line, 120, y);
+      y += 46;
+    }
+    y += 38;
+  }
+
+  // Takeaway box
+  const takeawayLines = wrapCanvasLines(ctx, result.executive_takeaway, 790, 4);
+  const boxHeight = 100 + takeawayLines.length * 46;
+  const boxY = Math.min(y + 10, 1400);
+  ctx.fillStyle = "rgba(45, 212, 191, 0.12)";
+  ctx.strokeStyle = "rgba(45, 212, 191, 0.45)";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.roundRect(120, boxY, 840, boxHeight, 26);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = "#5EEAD4";
+  ctx.font = "700 28px Inter, system-ui, sans-serif";
+  ctx.fillText("SMARTEST MOVE", 156, boxY + 52);
+
+  ctx.fillStyle = "#F8FAFC";
+  ctx.font = "600 33px Inter, system-ui, sans-serif";
+  let ty = boxY + 102;
+  for (const line of takeawayLines) {
+    ctx.fillText(line, 156, ty);
+    ty += 46;
+  }
+
+  // Watermark footer (zero raw private text included)
+  ctx.fillStyle = "#94A3B8";
+  ctx.font = "600 30px Inter, system-ui, sans-serif";
+  ctx.fillText("Decode any text in 5s  →  @trychoice.uk", 120, 1700);
+
+  return new Promise((resolve) =>
+    canvas.toBlob((blob) => resolve(blob), "image/png"),
   );
 }
 
-export function DecodeReport({ decode, creditsRemaining, onReset }: DecodeReportProps) {
+export const DecodeReport: React.FC<DecodeReportProps> = ({
+  result,
+  pass,
+  onReset,
+}) => {
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [shareStatus, setShareStatus] = useState<string | null>(null);
 
-  async function copyReply(text: string, idx: number) {
+  async function copyText(text: string): Promise<boolean> {
     try {
-      await navigator.clipboard.writeText(text);
-      setCopiedIdx(idx);
-      window.setTimeout(() => setCopiedIdx(null), 1800);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
     } catch {
-      // Ignore clipboard failures
+      // Fallback below
+    }
+    try {
+      const el = document.createElement("textarea");
+      el.value = text;
+      el.style.position = "fixed";
+      el.style.opacity = "0";
+      document.body.appendChild(el);
+      el.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(el);
+      return ok;
+    } catch {
+      return false;
     }
   }
 
-  return (
-    <article className="flex flex-col gap-4 animate-in fade-in">
-      <header className="flex flex-col gap-2 rounded-3xl border border-[#00F5D4]/20 bg-[#00F5D4]/[0.06] p-5">
-        <span className="flex items-center gap-2 text-xs font-semibold uppercase tracking-widest text-[#00F5D4]">
-          <Eye className="h-4 w-4" aria-hidden="true" />
-          Decode unlocked
-        </span>
-        <h2 className="text-2xl font-extrabold leading-tight text-[#F3F4F6]">{decode.headline}</h2>
-        {decode.context_read && (
-          <p className="pt-1 text-sm leading-relaxed text-[#E5E7EB]">{decode.context_read}</p>
-        )}
-      </header>
+  async function handleCopyReply(idx: number, text: string) {
+    const ok = await copyText(text);
+    if (ok) {
+      setCopiedIdx(idx);
+      window.setTimeout(() => setCopiedIdx(null), 1800);
+    }
+  }
 
-      <section className="flex flex-col gap-2 rounded-2xl border border-white/10 bg-white/[0.03] p-4">
-        <h3 className="text-sm font-semibold text-[#FFD166]">True intent</h3>
-        <p className="text-sm leading-relaxed text-[#D1D5DB]">{decode.true_intent}</p>
+  async function handleCopyRecoveryCode() {
+    if (!pass?.recoveryCode) return;
+    const ok = await copyText(pass.recoveryCode);
+    if (ok) {
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 2000);
+    }
+  }
+
+  async function handleShareStoryCard() {
+    setShareStatus("Building 9:16 card...");
+    try {
+      const blob = await generateStoryCardBlob(result);
+      if (!blob) throw new Error("Canvas unavailable");
+
+      const file = new File([blob], "vibecheck-verdict.png", {
+        type: "image/png",
+      });
+
+      if (
+        typeof navigator.canShare === "function" &&
+        navigator.canShare({ files: [file] })
+      ) {
+        await navigator.share({
+          files: [file],
+          title: "VibeCheck Verdict",
+          text: `My VibeCheck verdict: "${result.headline}" — try it at https://vibecheck-hq.github.io/VibeCheck/`,
+        });
+        setShareStatus("Shared!");
+      } else {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "vibecheck-verdict.png";
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+        setShareStatus("Story card saved (ready for IG Stories)");
+      }
+    } catch {
+      const shareText = `VibeCheck verdict: "${result.headline}"\nSmartest move: ${result.executive_takeaway}\nhttps://vibecheck-hq.github.io/VibeCheck/`;
+      const copied = await copyText(shareText);
+      setShareStatus(copied ? "Verdict copied to clipboard" : "Share unavailable in this browser");
+    }
+    window.setTimeout(() => setShareStatus(null), 3200);
+  }
+
+  return (
+    <div className="space-y-5">
+      {/* Verdict Card */}
+      <section className="rounded-2xl border border-teal-400/25 bg-slate-900/80 p-5 shadow-xl">
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <span className="rounded-full bg-teal-400/15 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wider text-teal-300">
+            Headline Verdict
+          </span>
+          {pass && (
+            <span className="font-mono text-xs text-slate-400">
+              {pass.creditsRemaining} decodes left
+            </span>
+          )}
+        </div>
+
+        <h2 className="text-xl font-extrabold leading-snug text-white">
+          {result.headline}
+        </h2>
+
+        {result.context_read && (
+          <p className="mt-2.5 text-sm leading-relaxed text-slate-300">
+            {result.context_read}
+          </p>
+        )}
+
+        <div className="mt-4 flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={handleShareStoryCard}
+            className="rounded-xl border border-teal-400/40 bg-teal-400/10 px-3.5 py-2 text-xs font-semibold text-teal-200 transition hover:bg-teal-400/20"
+          >
+            Save / Share 9:16 Story Card
+          </button>
+          <button
+            type="button"
+            onClick={onReset}
+            className="rounded-xl border border-slate-700 bg-slate-800/80 px-3.5 py-2 text-xs font-semibold text-slate-200 transition hover:bg-slate-700"
+          >
+            Decode Another Text
+          </button>
+        </div>
+
+        {shareStatus && (
+          <p className="mt-2 text-xs text-teal-300">{shareStatus}</p>
+        )}
       </section>
 
-      {decode.phrase_breakdown && decode.phrase_breakdown.length > 0 && (
-        <section className="flex flex-col gap-3 rounded-2xl border border-white/10 bg-white/[0.03] p-4">
-          <h3 className="flex items-center gap-2 text-sm font-semibold text-[#7DD3FC]">
-            <Target className="h-4 w-4" aria-hidden="true" />
-            Phrasing & leverage breakdown
+      {/* Recovery Code Backup Banner */}
+      {pass?.recoveryCode && (
+        <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-700/80 bg-slate-900/70 px-4 py-3">
+          <div>
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+              Pass Recovery Code (Save for any browser)
+            </p>
+            <p className="font-mono text-sm font-bold tracking-wider text-teal-300">
+              {pass.recoveryCode}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleCopyRecoveryCode}
+            className="rounded-lg border border-slate-600 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-800"
+          >
+            {copiedCode ? "Copied" : "Copy Code"}
+          </button>
+        </section>
+      )}
+
+      {/* True Intent */}
+      <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
+        <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+          True Intent
+        </h3>
+        <p className="mt-2 text-sm leading-relaxed text-slate-200">
+          {result.true_intent}
+        </p>
+      </section>
+
+      {/* Phrasing Breakdown */}
+      {result.phrase_breakdown && result.phrase_breakdown.length > 0 && (
+        <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+            Phrasing &amp; Leverage Breakdown
           </h3>
-          <div className="flex flex-col gap-2.5">
-            {decode.phrase_breakdown.map((item, idx) => (
-              <div key={idx} className="flex flex-col gap-1 rounded-xl border border-white/10 bg-[#0E1015] p-3">
-                <span className="text-xs font-semibold text-[#00F5D4]">"{item.quote}"</span>
-                <p className="text-sm leading-relaxed text-[#D1D5DB]">{item.signal}</p>
+          <ul className="mt-3 space-y-3">
+            {result.phrase_breakdown.map((item, idx) => (
+              <li
+                key={idx}
+                className="rounded-xl border border-slate-800 bg-slate-950/60 p-3"
+              >
+                <p className="font-mono text-xs font-semibold text-teal-300">
+                  “{item.phrase}”
+                </p>
+                <p className="mt-1 text-xs leading-relaxed text-slate-300">
+                  {item.signal}
+                </p>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {/* Red & Green Flags */}
+      <div className="grid gap-4 sm:grid-cols-2">
+        <section className="rounded-2xl border border-rose-500/25 bg-rose-950/20 p-4">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-rose-300">
+            Red Flags
+          </h3>
+          <ul className="mt-2.5 space-y-2 text-xs leading-relaxed text-slate-200">
+            {result.red_flags.map((flag, i) => (
+              <li key={i} className="flex gap-2">
+                <span className="text-rose-400">•</span>
+                <span>{flag}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+
+        <section className="rounded-2xl border border-emerald-500/25 bg-emerald-950/20 p-4">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-emerald-300">
+            Green Flags
+          </h3>
+          <ul className="mt-2.5 space-y-2 text-xs leading-relaxed text-slate-200">
+            {result.green_flags.map((flag, i) => (
+              <li key={i} className="flex gap-2">
+                <span className="text-emerald-400">•</span>
+                <span>{flag}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      </div>
+
+      {/* Tailored UK Reply Options */}
+      {result.reply_options && result.reply_options.length > 0 && (
+        <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+            Tailored UK Replies (Tap to Copy)
+          </h3>
+          <div className="mt-3 space-y-3">
+            {result.reply_options.map((opt, idx) => (
+              <div
+                key={idx}
+                className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-teal-300">
+                    {opt.label}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyReply(idx, opt.text)}
+                    className="rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:bg-slate-800"
+                  >
+                    {copiedIdx === idx ? "Copied" : "Copy"}
+                  </button>
+                </div>
+                <p className="mt-2 text-sm leading-relaxed text-slate-100">
+                  {opt.text}
+                </p>
               </div>
             ))}
           </div>
         </section>
       )}
 
-      <FlagList title="Red flags" items={decode.red_flags} tone="red" />
-      <FlagList title="Green flags" items={decode.green_flags} tone="green" />
-
-      {decode.reply_options && decode.reply_options.length > 0 && (
-        <section className="flex flex-col gap-3 rounded-2xl border border-white/10 bg-white/[0.03] p-4">
-          <h3 className="flex items-center gap-2 text-sm font-semibold text-[#00F5D4]">
-            <MessageSquare className="h-4 w-4" aria-hidden="true" />
-            Tailored replies (tap to copy)
-          </h3>
-          <div className="flex flex-col gap-2.5">
-            {decode.reply_options.map((option, idx) => (
-              <button
-                key={idx}
-                type="button"
-                onClick={() => copyReply(option.text, idx)}
-                className="flex flex-col gap-1.5 rounded-xl border border-white/10 bg-[#0E1015] p-3.5 text-left transition-colors hover:border-[#00F5D4]/50"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold uppercase tracking-wider text-[#00F5D4]">
-                    {option.label}
-                  </span>
-                  <span className="inline-flex items-center gap-1 text-xs text-[#9CA3AF]">
-                    {copiedIdx === idx ? (
-                      <>
-                        <Check className="h-3.5 w-3.5 text-[#34D399]" />
-                        <span className="text-[#34D399]">Copied</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="h-3.5 w-3.5" />
-                        <span>Copy</span>
-                      </>
-                    )}
-                  </span>
-                </div>
-                <p className="text-sm leading-relaxed text-[#F3F4F6]">{option.text}</p>
-              </button>
-            ))}
-          </div>
-        </section>
-      )}
-
-      <section className="flex flex-col gap-2 rounded-2xl border border-[#00BBF9]/30 bg-[#00BBF9]/[0.06] p-4">
-        <h3 className="flex items-center gap-2 text-sm font-semibold text-[#7DD3FC]">
-          <MessageCircle className="h-4 w-4" aria-hidden="true" />
-          Your move
+      {/* Executive Takeaway */}
+      <section className="rounded-2xl border border-teal-400/35 bg-teal-950/30 p-5">
+        <h3 className="text-xs font-bold uppercase tracking-wider text-teal-300">
+          Smartest Move Right Now
         </h3>
-        <p className="text-sm leading-relaxed text-[#E5E7EB]">{decode.executive_takeaway}</p>
+        <p className="mt-2 text-sm font-medium leading-relaxed text-white">
+          {result.executive_takeaway}
+        </p>
       </section>
 
-      <div className="flex items-center justify-between gap-3 pt-2">
-        <span className="text-xs font-medium text-[#00F5D4]">
-          {creditsRemaining} {creditsRemaining === 1 ? 'decode' : 'decodes'} left on your pass
-        </span>
-        <button
-          type="button"
-          onClick={onReset}
-          className="flex items-center gap-2 rounded-xl border border-white/10 px-4 py-2 text-sm font-semibold text-[#F3F4F6] transition-colors duration-200 hover:border-[#00F5D4]/50 hover:text-[#00F5D4] active:scale-[0.98]"
-        >
-          <RotateCcw className="h-4 w-4" aria-hidden="true" />
-          Decode another
-        </button>
-      </div>
-    </article>
+      {/* Cross-App Footer */}
+      <section className="rounded-2xl border border-slate-800 bg-slate-900/50 p-4">
+        <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+          More free tools on Choice
+        </p>
+        <div className="mt-2.5 flex flex-wrap gap-2">
+          {SIBLING_APPS.map((app) => (
+            <a
+              key={app.name}
+              href={buildCrossAppUrl(app.url)}
+              className="rounded-lg border border-slate-700/80 bg-slate-950/70 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-teal-400/50 hover:text-teal-300"
+            >
+              {app.name} <span className="text-slate-500">· {app.tag}</span>
+            </a>
+          ))}
+        </div>
+      </section>
+    </div>
   );
-}
+};
