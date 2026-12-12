@@ -1,11 +1,24 @@
-import { SUPABASE_URL } from './config';
+import {
+  CREATE_CHECKOUT_URL,
+  getCurrentReturnOrigin,
+  getStoredUtmParams,
+  safeStorageGet,
+  safeStorageRemove,
+  safeStorageSet,
+} from "./config";
 
-export interface DecodePhraseSignal {
-  quote: string;
+const PASS_STORAGE_KEY = "vibecheck_pass_v1";
+const DRAFT_STORAGE_KEY = "vibecheck_pending_draft_v1";
+const DRAFT_TTL_MS = 30 * 60 * 1000;
+const REQUEST_TIMEOUT_MS = 35_000;
+const RETRYABLE_STATUSES = new Set([408, 429, 502, 503, 504]);
+
+export interface PhraseSignal {
+  phrase: string;
   signal: string;
 }
 
-export interface DecodeReplyOption {
+export interface ReplyOption {
   label: string;
   text: string;
 }
@@ -14,405 +27,279 @@ export interface DecodeResult {
   headline: string;
   context_read?: string;
   true_intent: string;
-  phrase_breakdown?: DecodePhraseSignal[];
+  phrase_breakdown?: PhraseSignal[];
   red_flags: string[];
   green_flags: string[];
-  reply_options?: DecodeReplyOption[];
+  reply_options?: ReplyOption[];
   executive_takeaway: string;
 }
 
-export interface StoredPass {
+export interface TeaserResult {
+  headline: string;
+  context_read: string;
+  red_flag_preview: string;
+  locked_counts: {
+    redFlagsTotal: number;
+    greenFlagsTotal: number;
+    phrasesTotal: number;
+    repliesTotal: number;
+  };
+}
+
+export interface PassState {
   stripeSessionId: string;
+  recoveryCode: string;
   creditsRemaining: number;
+  creditsTotal: number;
   updatedAt: number;
 }
 
-export type UnlockStatus =
-  | { state: 'pending' }
-  | {
-      state: 'unlocked';
-      decode: DecodeResult;
-      creditsRemaining: number;
-      stripeSessionId: string;
-    }
-  | {
-      state: 'pass_ready';
-      creditsRemaining: number;
-      stripeSessionId: string;
-    };
+export type CheckoutResponse =
+  | { mode: "checkout"; checkoutUrl: string; stripeSessionId: string; recoveryCode: string }
+  | { mode: "decoded"; result: DecodeResult; pass: PassState };
 
-export type StartCheckoutResult =
-  | { kind: 'unlocked'; decode: DecodeResult; creditsRemaining: number; stripeSessionId: string }
-  | { kind: 'redirect'; checkoutUrl: string };
+export type VerifyResponse =
+  | { status: "pending" }
+  | { status: "pass_ready"; pass: PassState }
+  | { status: "unlocked"; result: DecodeResult; pass: PassState };
 
-export class CheckApiError extends Error {
-  public readonly status?: number;
-  public readonly retryable: boolean;
-
-  constructor(message: string, options?: { status?: number; retryable?: boolean }) {
-    super(message);
-    this.name = 'CheckApiError';
-    this.status = options?.status;
-    this.retryable = options?.retryable ?? false;
-    Object.setPrototypeOf(this, new.target.prototype);
-  }
-}
-
-export const CheckoutError = CheckApiError;
-
-const CHECKOUT_FUNCTION_URL = `${SUPABASE_URL}/functions/v1/create-checkout`;
-const REQUEST_TIMEOUT_MS = 35000;
-const PASS_STORAGE_KEY = 'vibecheck_pass_v1';
-const DRAFT_STORAGE_KEY = 'vibecheck_pending_draft_v1';
-const DRAFT_TTL_MS = 30 * 60 * 1000;
-
-function getReturnOrigin(): string {
-  const baseUrl = import.meta.env.BASE_URL || '/';
-  return new URL(baseUrl, window.location.origin).href.replace(/\/+$/, '');
-}
-
-export function getStoredPass(): StoredPass | null {
-  if (typeof window === 'undefined') return null;
+export function getSavedPass(): PassState | null {
+  const raw = safeStorageGet("local", PASS_STORAGE_KEY);
+  if (!raw) return null;
   try {
-    const raw = window.localStorage.getItem(PASS_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<StoredPass>;
+    const parsed = JSON.parse(raw) as Partial<PassState>;
     if (
-      typeof parsed.stripeSessionId === 'string' &&
-      parsed.stripeSessionId.startsWith('cs_') &&
-      typeof parsed.creditsRemaining === 'number' &&
+      typeof parsed.stripeSessionId === "string" &&
+      parsed.stripeSessionId.startsWith("cs_") &&
+      typeof parsed.creditsRemaining === "number" &&
       parsed.creditsRemaining > 0
     ) {
       return {
         stripeSessionId: parsed.stripeSessionId,
+        recoveryCode:
+          typeof parsed.recoveryCode === "string" ? parsed.recoveryCode : "",
         creditsRemaining: parsed.creditsRemaining,
-        updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
+        creditsTotal:
+          typeof parsed.creditsTotal === "number" && parsed.creditsTotal > 0
+            ? parsed.creditsTotal
+            : parsed.creditsRemaining,
+        updatedAt:
+          typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
       };
     }
-    return null;
   } catch {
-    return null;
+    // Corrupted storage entry
   }
+  return null;
 }
 
-export function saveStoredPass(stripeSessionId: string, creditsRemaining: number): StoredPass | null {
-  if (typeof window === 'undefined') return null;
-  if (!stripeSessionId || !stripeSessionId.startsWith('cs_') || creditsRemaining <= 0) {
-    clearStoredPass();
-    return null;
+export function savePass(pass: Omit<PassState, "updatedAt">): PassState {
+  const full: PassState = { ...pass, updatedAt: Date.now() };
+  if (full.creditsRemaining <= 0) {
+    safeStorageRemove("local", PASS_STORAGE_KEY);
+  } else {
+    safeStorageSet("local", PASS_STORAGE_KEY, JSON.stringify(full));
   }
-  const pass: StoredPass = {
-    stripeSessionId,
-    creditsRemaining,
-    updatedAt: Date.now(),
-  };
-  try {
-    window.localStorage.setItem(PASS_STORAGE_KEY, JSON.stringify(pass));
-  } catch {
-    // Ignore storage quota / private mode errors
-  }
-  return pass;
+  return full;
 }
 
-export function clearStoredPass(): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.removeItem(PASS_STORAGE_KEY);
-  } catch {
-    // Ignore storage errors
-  }
+export function clearSavedPass(): void {
+  safeStorageRemove("local", PASS_STORAGE_KEY);
 }
 
 export function savePendingDraft(text: string): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.sessionStorage.setItem(DRAFT_STORAGE_KEY, text);
-  } catch {
-    // Ignore storage errors
-  }
-  try {
-    window.localStorage.setItem(
-      DRAFT_STORAGE_KEY,
-      JSON.stringify({ text, savedAt: Date.now() }),
-    );
-  } catch {
-    // Ignore storage errors
-  }
+  const trimmed = text.trim();
+  if (!trimmed) return;
+  safeStorageSet("session", DRAFT_STORAGE_KEY, trimmed);
+  safeStorageSet(
+    "local",
+    DRAFT_STORAGE_KEY,
+    JSON.stringify({ text: trimmed, savedAt: Date.now() }),
+  );
 }
 
 export function getPendingDraft(): string {
-  if (typeof window === 'undefined') return '';
+  const fromSession = safeStorageGet("session", DRAFT_STORAGE_KEY);
+  if (fromSession && fromSession.trim()) return fromSession.trim();
+
+  const fromLocal = safeStorageGet("local", DRAFT_STORAGE_KEY);
+  if (!fromLocal) return "";
   try {
-    const sessionDraft = window.sessionStorage.getItem(DRAFT_STORAGE_KEY);
-    if (sessionDraft && sessionDraft.trim().length > 0) {
-      return sessionDraft;
-    }
-  } catch {
-    // Ignore storage errors
-  }
-  try {
-    const raw = window.localStorage.getItem(DRAFT_STORAGE_KEY);
-    if (!raw) return '';
-    const parsed = JSON.parse(raw) as { text?: unknown; savedAt?: unknown };
+    const parsed = JSON.parse(fromLocal) as { text?: string; savedAt?: number };
     if (
-      typeof parsed.text === 'string' &&
-      parsed.text.trim().length > 0 &&
-      typeof parsed.savedAt === 'number' &&
+      typeof parsed.text === "string" &&
+      typeof parsed.savedAt === "number" &&
       Date.now() - parsed.savedAt <= DRAFT_TTL_MS
     ) {
-      return parsed.text;
+      return parsed.text.trim();
     }
-    window.localStorage.removeItem(DRAFT_STORAGE_KEY);
   } catch {
-    // Ignore storage errors
+    // Ignore malformed draft
   }
-  return '';
+  return "";
 }
 
 export function clearPendingDraft(): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.sessionStorage.removeItem(DRAFT_STORAGE_KEY);
-  } catch {
-    // Ignore storage errors
-  }
-  try {
-    window.localStorage.removeItem(DRAFT_STORAGE_KEY);
-  } catch {
-    // Ignore storage errors
-  }
+  safeStorageRemove("session", DRAFT_STORAGE_KEY);
+  safeStorageRemove("local", DRAFT_STORAGE_KEY);
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
-}
+async function postApi(
+  payload: Record<string, unknown>,
+  allowRetry = true,
+): Promise<Record<string, unknown>> {
+  const maxAttempts = allowRetry ? 2 : 1;
+  let lastError: Error | null = null;
 
-function toStringArray(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value
-    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-    .map((item) => item.trim());
-}
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
-function toPhraseBreakdown(value: unknown): DecodePhraseSignal[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  const items = value
-    .filter(
-      (item): item is { quote: string; signal: string } =>
-        isRecord(item) &&
-        typeof item.quote === 'string' &&
-        typeof item.signal === 'string' &&
-        item.quote.trim().length > 0 &&
-        item.signal.trim().length > 0,
-    )
-    .map((item) => ({ quote: item.quote.trim(), signal: item.signal.trim() }));
-  return items.length > 0 ? items : undefined;
-}
+    try {
+      const res = await fetch(CREATE_CHECKOUT_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify(payload),
+      });
 
-function toReplyOptions(value: unknown): DecodeReplyOption[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  const items = value
-    .filter(
-      (item): item is { label: string; text: string } =>
-        isRecord(item) &&
-        typeof item.label === 'string' &&
-        typeof item.text === 'string' &&
-        item.label.trim().length > 0 &&
-        item.text.trim().length > 0,
-    )
-    .map((item) => ({ label: item.label.trim(), text: item.text.trim() }));
-  return items.length > 0 ? items : undefined;
-}
+      const data = (await res.json().catch(() => ({}))) as Record<
+        string,
+        unknown
+      >;
 
-function normalizeDecodeResult(value: unknown): DecodeResult | null {
-  if (!isRecord(value)) return null;
-  if (
-    typeof value.headline !== 'string' ||
-    value.headline.trim().length === 0 ||
-    typeof value.true_intent !== 'string' ||
-    value.true_intent.trim().length === 0
-  ) {
-    return null;
-  }
+      if (res.ok) {
+        return data;
+      }
 
-  const takeaway =
-    typeof value.executive_takeaway === 'string' && value.executive_takeaway.trim().length > 0
-      ? value.executive_takeaway.trim()
-      : typeof value.executive_summary === 'string' && value.executive_summary.trim().length > 0
-        ? value.executive_summary.trim()
-        : value.true_intent.trim();
+      const msg =
+        typeof data.error === "string" && data.error
+          ? data.error
+          : `Request failed (${res.status}). Please try again.`;
 
-  const contextRead =
-    typeof value.context_read === 'string' && value.context_read.trim().length > 0
-      ? value.context_read.trim()
-      : undefined;
+      if (RETRYABLE_STATUSES.has(res.status) && attempt < maxAttempts) {
+        lastError = new Error(msg);
+        await new Promise((r) => window.setTimeout(r, 1200));
+        continue;
+      }
+      throw new Error(msg);
+    } catch (err) {
+      const isAbort =
+        err instanceof DOMException && err.name === "AbortError";
+      const message = isAbort
+        ? "The request took too long. Check your connection and tap Try Again."
+        : err instanceof Error
+          ? err.message
+          : "Network error. Please try again.";
 
-  const phraseBreakdown = toPhraseBreakdown(value.phrase_breakdown);
-  const replyOptions = toReplyOptions(value.reply_options);
-
-  return {
-    headline: value.headline.trim(),
-    ...(contextRead ? { context_read: contextRead } : {}),
-    true_intent: value.true_intent.trim(),
-    ...(phraseBreakdown ? { phrase_breakdown: phraseBreakdown } : {}),
-    red_flags: toStringArray(value.red_flags),
-    green_flags: toStringArray(value.green_flags),
-    ...(replyOptions ? { reply_options: replyOptions } : {}),
-    executive_takeaway: takeaway,
-  };
-}
-
-async function callCheckoutEndpoint(body: Record<string, unknown>): Promise<unknown> {
-  const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-
-  try {
-    const response = await fetch(CHECKOUT_FUNCTION_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
-
-    const data: unknown = await response.json().catch(() => null);
-
-    if (!response.ok) {
-      const serverMsg =
-        isRecord(data) && typeof data.error === 'string' && data.error.trim().length > 0
-          ? data.error.trim()
-          : '';
-      const retryable =
-        response.status === 408 || response.status === 429 || response.status === 502 || response.status === 503 || response.status === 504;
-      throw new CheckApiError(
-        serverMsg || `Request failed (${response.status}). Please try again.`,
-        { status: response.status, retryable },
-      );
-    }
-
-    return data;
-  } catch (err) {
-    if (err instanceof CheckApiError) throw err;
-    const isAbort =
-      (err instanceof DOMException && err.name === 'AbortError') ||
-      (err instanceof Error && err.name === 'AbortError');
-    if (isAbort) {
-      throw new CheckApiError(
-        'The request took too long. Check your connection and try again.',
-        { retryable: true },
-      );
-    }
-    throw new CheckApiError('Network error. Check your connection and try again.', {
-      retryable: true,
-    });
-  } finally {
-    window.clearTimeout(timeout);
-  }
-}
-
-export async function startCheckout(rawText: string): Promise<StartCheckoutResult> {
-  const storedPass = getStoredPass();
-  savePendingDraft(rawText);
-
-  const data = await callCheckoutEndpoint({
-    raw_text: rawText,
-    return_origin: getReturnOrigin(),
-    ...(storedPass ? { pass_session_id: storedPass.stripeSessionId } : {}),
-  });
-
-  if (isRecord(data) && data.status === 'unlocked') {
-    const decode = normalizeDecodeResult(data.decode_result);
-    if (decode) {
-      const creditsRemaining =
-        typeof data.credits_remaining === 'number' ? data.credits_remaining : 0;
-      const stripeSessionId =
-        typeof data.stripe_session_id === 'string' && data.stripe_session_id.startsWith('cs_')
-          ? data.stripe_session_id
-          : storedPass?.stripeSessionId || '';
-      saveStoredPass(stripeSessionId, creditsRemaining);
-      clearPendingDraft();
-
-      return {
-        kind: 'unlocked',
-        decode,
-        creditsRemaining,
-        stripeSessionId,
-      };
+      if ((isAbort || message.includes("Failed to fetch")) && attempt < maxAttempts) {
+        lastError = new Error(message);
+        await new Promise((r) => window.setTimeout(r, 1200));
+        continue;
+      }
+      throw new Error(message);
+    } finally {
+      window.clearTimeout(timer);
     }
   }
 
-  if (isRecord(data) && typeof data.checkout_url === 'string' && data.checkout_url.length > 0) {
-    if (storedPass) clearStoredPass();
-    return { kind: 'redirect', checkoutUrl: data.checkout_url };
-  }
-
-  throw new CheckApiError('Checkout could not be started. Please try again.');
+  throw lastError ?? new Error("Request failed. Please try again.");
 }
 
-export async function verifyUnlock(
+export async function requestTeaser(rawText: string): Promise<TeaserResult> {
+  const data = await postApi({ action: "teaser", rawText: rawText.trim() }, true);
+  if (!data.teaser || typeof data.teaser !== "object") {
+    throw new Error("Could not generate preview. Please try again.");
+  }
+  return data.teaser as TeaserResult;
+}
+
+export async function startCheckout(
+  rawText: string,
   sessionUuid: string,
-  stripeSessionId: string,
-): Promise<UnlockStatus> {
-  const draftFallback = getPendingDraft();
+): Promise<CheckoutResponse> {
+  const trimmed = rawText.trim();
+  savePendingDraft(trimmed);
+  const existingPass = getSavedPass();
 
-  const data = await callCheckoutEndpoint({
-    action: 'verify',
-    session_uuid: sessionUuid,
-    stripe_session_id: stripeSessionId,
-    ...(draftFallback ? { raw_text: draftFallback } : {}),
-  });
+  const data = await postApi(
+    {
+      action: "create",
+      rawText: trimmed,
+      sessionUuid,
+      passSessionId: existingPass?.stripeSessionId ?? "",
+      returnOrigin: getCurrentReturnOrigin(),
+      utm: getStoredUtmParams(),
+    },
+    Boolean(existingPass), // Auto-retry pass decodes; avoid duplicate checkout creation
+  );
 
-  if (isRecord(data)) {
-    const status = typeof data.status === 'string' ? data.status.toLowerCase() : '';
-
-    if (status === 'pending' || status === 'processing') {
-      return { state: 'pending' };
-    }
-
-    const decode = normalizeDecodeResult(data.decode_result);
-    const isUnlockedStatus =
-      status === 'unlocked' || status === 'completed' || status === 'paid';
-
-    if (decode && (isUnlockedStatus || status === '')) {
-      const creditsRemaining =
-        typeof data.credits_remaining === 'number' ? data.credits_remaining : 49;
-      const resolvedSessionId =
-        typeof data.stripe_session_id === 'string' && data.stripe_session_id.startsWith('cs_')
-          ? data.stripe_session_id
-          : stripeSessionId;
-      saveStoredPass(resolvedSessionId, creditsRemaining);
-      clearPendingDraft();
-
-      return {
-        state: 'unlocked',
-        decode,
-        creditsRemaining,
-        stripeSessionId: resolvedSessionId,
-      };
-    }
-
-    if (isUnlockedStatus) {
-      const creditsRemaining =
-        typeof data.credits_remaining === 'number' ? data.credits_remaining : 50;
-      const resolvedSessionId =
-        typeof data.stripe_session_id === 'string' && data.stripe_session_id.startsWith('cs_')
-          ? data.stripe_session_id
-          : stripeSessionId;
-      saveStoredPass(resolvedSessionId, creditsRemaining);
-      clearPendingDraft();
-
-      return {
-        state: 'pass_ready',
-        creditsRemaining,
-        stripeSessionId: resolvedSessionId,
-      };
-    }
-
-    if (typeof data.error === 'string' && data.error.trim().length > 0) {
-      throw new CheckApiError(data.error.trim(), { retryable: false });
-    }
+  if (data.mode === "decoded" && data.result && data.pass) {
+    const saved = savePass(data.pass as Omit<PassState, "updatedAt">);
+    clearPendingDraft();
+    return {
+      mode: "decoded",
+      result: data.result as DecodeResult,
+      pass: saved,
+    };
   }
 
-  throw new CheckApiError('We could not confirm your payment yet. Please try again.', {
-    retryable: true,
-  });
+  if (data.mode === "checkout" && typeof data.checkoutUrl === "string") {
+    return {
+      mode: "checkout",
+      checkoutUrl: data.checkoutUrl,
+      stripeSessionId: String(data.stripeSessionId ?? ""),
+      recoveryCode: String(data.recoveryCode ?? ""),
+    };
+  }
+
+  throw new Error("Unexpected response from VibeCheck server.");
+}
+
+export async function verifyCheckout(
+  stripeSessionId: string,
+  sessionUuid: string,
+): Promise<VerifyResponse> {
+  const draft = getPendingDraft();
+  const data = await postApi(
+    {
+      action: "verify",
+      stripeSessionId,
+      sessionUuid,
+      rawText: draft,
+    },
+    false,
+  );
+
+  if (data.status === "pending") {
+    return { status: "pending" };
+  }
+
+  if (data.status === "unlocked" && data.result && data.pass) {
+    const saved = savePass(data.pass as Omit<PassState, "updatedAt">);
+    clearPendingDraft();
+    return {
+      status: "unlocked",
+      result: data.result as DecodeResult,
+      pass: saved,
+    };
+  }
+
+  if (data.status === "pass_ready" && data.pass) {
+    const saved = savePass(data.pass as Omit<PassState, "updatedAt">);
+    return {
+      status: "pass_ready",
+      pass: saved,
+    };
+  }
+
+  throw new Error("Could not confirm payment yet. Tap Try Again.");
+}
+
+export async function recoverPass(code: string): Promise<PassState> {
+  const data = await postApi({ action: "recover", code: code.trim() }, false);
+  if (!data.pass || typeof data.pass !== "object") {
+    throw new Error("Pass lookup returned no credits.");
+  }
+  return savePass(data.pass as Omit<PassState, "updatedAt">);
 }
