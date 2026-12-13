@@ -4,8 +4,54 @@ export const SUPABASE_URL = (
 
 export const CREATE_CHECKOUT_URL = `${SUPABASE_URL}/functions/v1/create-checkout`;
 
-export const PASS_PRICE_DISPLAY = "£1.99";
-export const PASS_TOTAL_DECODES = 10;
+export const GBP_PACKS = [
+  {
+    id: "entry_199",
+    name: "Entry",
+    price: "£1.99",
+    pricePence: 199,
+    decodes: 10,
+    description: "10 full reads",
+  },
+  {
+    id: "insula_299",
+    name: "Insula-Bypass",
+    price: "£2.99",
+    pricePence: 299,
+    decodes: 18,
+    description: "18 full reads",
+  },
+  {
+    id: "deep_thread_499",
+    name: "Deep Thread",
+    price: "£4.99",
+    pricePence: 499,
+    decodes: 35,
+    description: "35 full reads",
+  },
+] as const;
+
+export type GbpPackId = (typeof GBP_PACKS)[number]["id"];
+
+export const DEFAULT_GBP_PACK = GBP_PACKS[1];
+export const PASS_PRICE_DISPLAY = DEFAULT_GBP_PACK.price;
+export const PASS_TOTAL_DECODES = DEFAULT_GBP_PACK.decodes;
+export const COMPLAINTS_EMAIL = "vibecheckgenz01@gmail.com";
+
+export const UK_DATING_SAMPLES = [
+  {
+    label: "The rain check",
+    text: "Work's been mad this week, but we should deffo sort that drink soon x",
+  },
+  {
+    label: "The soft let-down",
+    text: "You're lovely, I'm just not sure I'm ready for anything serious atm",
+  },
+  {
+    label: "The vague follow-up",
+    text: "Had a really nice time last night — let's see how the week goes?",
+  },
+] as const;
 
 export const CHOICE_HUB_URL = "https://vibecheck-hq.github.io/Choice/";
 

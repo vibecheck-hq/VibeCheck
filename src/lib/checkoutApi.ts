@@ -1,5 +1,6 @@
 import {
   CREATE_CHECKOUT_URL,
+  GbpPackId,
   getCurrentReturnOrigin,
   getStoredUtmParams,
   safeStorageGet,
@@ -158,7 +159,10 @@ async function postApi(
     try {
       const res = await fetch(CREATE_CHECKOUT_URL, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "x-region": "eu-west-1",
+        },
         signal: controller.signal,
         body: JSON.stringify(payload),
       });
@@ -217,6 +221,8 @@ export async function requestTeaser(rawText: string): Promise<TeaserResult> {
 export async function startCheckout(
   rawText: string,
   sessionUuid: string,
+  packId: GbpPackId,
+  ukResidentConfirmed: boolean,
 ): Promise<CheckoutResponse> {
   const trimmed = rawText.trim();
   savePendingDraft(trimmed);
@@ -227,6 +233,8 @@ export async function startCheckout(
       action: "create",
       rawText: trimmed,
       sessionUuid,
+      packId,
+      ukResidentConfirmed,
       passSessionId: existingPass?.stripeSessionId ?? "",
       returnOrigin: getCurrentReturnOrigin(),
       utm: getStoredUtmParams(),

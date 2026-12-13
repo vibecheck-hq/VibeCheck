@@ -27,7 +27,7 @@ export default {
           500: '#10D9A0',
           600: '#0BB585',
         },
-        // 3% — Semantic flags & warm amber-gold 99p upsell
+        // 3% — Semantic flags & warm amber-gold accents
         signal: {
           green: '#10B981',
           amber: '#F59E0B',
