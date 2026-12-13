@@ -1,12 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   buildCrossAppUrl,
   captureUtmParams,
   CHOICE_HUB_URL,
+  COMPLAINTS_EMAIL,
   isInAppWebView,
-  PASS_PRICE_DISPLAY,
-  PASS_TOTAL_DECODES,
   SIBLING_APPS,
+  UK_DATING_SAMPLES,
 } from "./lib/config";
 import {
   DecodeResult,
@@ -72,17 +72,6 @@ function createSessionUuid(): string {
   return `vc-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-const SAMPLE_TEXTS = [
-  {
-    label: "Flaky dating text",
-    text: "Haha yeah I've just been super busy with work lately, definitely need to catch up soon though x",
-  },
-  {
-    label: "Work / client delay",
-    text: "Love the direction on this — let's circle back next month once Q1 budgets settle and see what makes sense.",
-  },
-];
-
 export const App: React.FC = () => {
   const initial = useMemo(() => readInitialUrlState(), []);
   const [sessionUuid] = useState<string>(() => createSessionUuid());
@@ -107,15 +96,62 @@ export const App: React.FC = () => {
   const [recoverInput, setRecoverInput] = useState("");
   const [recoverLoading, setRecoverLoading] = useState(false);
   const [recoverError, setRecoverError] = useState<string | null>(null);
+  const [copiedLink, setCopiedLink] = useState<"restore" | "escape" | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
 
   const inWebView = useMemo(() => isInAppWebView(), []);
+  const autoRecoverStarted = useRef(false);
 
   useEffect(() => {
     captureUtmParams();
     if (initial.cancelled) {
       stripQueryParams();
     }
+    const passCode = new URLSearchParams(window.location.search).get("pass")?.trim() ?? "";
+    if (/^VC-[A-Z0-9]{4}-[A-Z0-9]{4}$/i.test(passCode) && !autoRecoverStarted.current) {
+      autoRecoverStarted.current = true;
+      setRecoverLoading(true);
+      recoverPass(passCode)
+        .then((restored) => {
+          setActivePass(restored);
+          setRecoverError(null);
+        })
+        .catch((error: unknown) => {
+          setRecoverError(error instanceof Error ? error.message : "Could not restore pass.");
+          setShowRecover(true);
+        })
+        .finally(() => setRecoverLoading(false));
+    }
   }, [initial.cancelled]);
+
+  async function copyLink(kind: "restore" | "escape") {
+    const recoveryCode = activePass?.recoveryCode ||
+      new URLSearchParams(window.location.search).get("pass") || "";
+    const url = `${window.location.origin}${window.location.pathname}${
+      recoveryCode ? `?pass=${encodeURIComponent(recoveryCode)}` : ""
+    }`;
+    setCopyError(null);
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url);
+      } else {
+        const input = document.createElement("textarea");
+        input.value = url;
+        input.style.position = "fixed";
+        input.style.opacity = "0";
+        document.body.append(input);
+        input.select();
+        const copied = document.execCommand("copy");
+        input.remove();
+        if (!copied) throw new Error("Clipboard access is unavailable in this browser.");
+      }
+      setCopiedLink(kind);
+      window.setTimeout(() => setCopiedLink(null), 1800);
+    } catch (error) {
+      setCopyError(error instanceof Error ? error.message : "Could not copy the link.");
+      setCopiedLink(null);
+    }
+  }
 
   const handleUnlockComplete = useCallback(
     (pass: PassState, unlockedResult: DecodeResult | null) => {
@@ -179,10 +215,26 @@ export const App: React.FC = () => {
     <div
       className="min-h-screen bg-[#0E0F11] text-slate-100"
       style={{
-        paddingTop: "max(16px, env(safe-area-inset-top, 0px))",
+        paddingTop: inWebView
+          ? "max(68px, calc(env(safe-area-inset-top, 0px) + 52px))"
+          : "max(16px, env(safe-area-inset-top, 0px))",
         paddingBottom: "max(28px, env(safe-area-inset-bottom, 0px))",
       }}
     >
+      {inWebView && (
+        <div className="fixed left-1/2 top-[max(8px,env(safe-area-inset-top))] z-50 flex w-[calc(100%-1rem)] max-w-xl -translate-x-1/2 items-center justify-between gap-2 rounded-full border border-teal-400/35 bg-slate-950/95 px-3 py-2 shadow-xl shadow-black/40 backdrop-blur">
+          <span className="min-w-0 text-[10px] font-medium leading-tight text-slate-200 sm:text-xs">
+            In-app browser detected — open in Chrome/Safari for Apple Pay &amp; Google Pay
+          </span>
+          <button
+            type="button"
+            onClick={() => void copyLink("escape")}
+            className="shrink-0 rounded-full bg-teal-400 px-2.5 py-1.5 text-[10px] font-bold text-slate-950"
+          >
+            {copiedLink === "escape" ? "Copied" : "Copy Link"}
+          </button>
+        </div>
+      )}
       <div className="mx-auto flex w-full max-w-xl flex-col px-4">
         {/* Top Bar (12 o'clock) */}
         <header className="mb-5 flex items-center justify-between gap-2">
@@ -195,9 +247,20 @@ export const App: React.FC = () => {
 
           <div className="flex items-center gap-2">
             {activePass ? (
-              <span className="rounded-full border border-teal-400/35 bg-teal-400/10 px-3 py-1 font-mono text-xs font-semibold text-teal-300">
-                {activePass.creditsRemaining} left
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="rounded-full border border-teal-400/35 bg-teal-400/10 px-3 py-1 font-mono text-xs font-semibold text-teal-300">
+                  {activePass.creditsRemaining} left
+                </span>
+                {activePass.recoveryCode && (
+                  <button
+                    type="button"
+                    onClick={() => void copyLink("restore")}
+                    className="rounded-full border border-slate-700 bg-slate-900/80 px-3 py-1 text-[11px] font-semibold text-slate-300 hover:border-teal-400/50 hover:text-teal-200"
+                  >
+                    {copiedLink === "restore" ? "Link Copied" : "Copy Restore Link"}
+                  </button>
+                )}
+              </div>
             ) : (
               <button
                 type="button"
@@ -212,6 +275,17 @@ export const App: React.FC = () => {
             )}
           </div>
         </header>
+
+        {copyError && (
+          <p role="alert" className="mb-3 rounded-xl border border-rose-500/40 bg-rose-950/50 px-3 py-2 text-xs text-rose-200">
+            {copyError}
+          </p>
+        )}
+        {recoverError && (activePass || !showRecover) && (
+          <p role="alert" className="mb-3 rounded-xl border border-rose-500/40 bg-rose-950/50 px-3 py-2 text-xs text-rose-200">
+            {recoverError}
+          </p>
+        )}
 
         {/* Restore Pass Drawer */}
         {showRecover && !activePass && (
@@ -307,7 +381,7 @@ export const App: React.FC = () => {
 
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap gap-1.5">
-                  {SAMPLE_TEXTS.map((sample) => (
+                  {UK_DATING_SAMPLES.map((sample) => (
                     <button
                       key={sample.label}
                       type="button"
@@ -418,15 +492,6 @@ export const App: React.FC = () => {
               }}
             />
 
-            {inWebView && !activePass && (
-              <p className="text-center text-[11px] text-slate-500">
-                Using Instagram/TikTok browser? Your{" "}
-                <span className="font-mono text-slate-400">VC-XXXX-XXXX</span>{" "}
-                code lets you restore your {PASS_TOTAL_DECODES}-decode pass (
-                {PASS_PRICE_DISPLAY}) in Chrome or Safari anytime.
-              </p>
-            )}
-
             {/* Cross-App Discovery Strip */}
             <footer className="border-t border-slate-800/80 pt-4">
               <p className="mb-2 text-center text-[11px] font-semibold uppercase tracking-wider text-slate-500">
@@ -446,6 +511,28 @@ export const App: React.FC = () => {
             </footer>
           </main>
         )}
+        <footer className="mt-5 border-t border-slate-800/80 pt-4 text-center text-[10px] leading-relaxed text-slate-500">
+          <p>
+            For a UK DUAA 2025 Section 164A data-protection complaint, email{" "}
+            <a
+              href={`mailto:${COMPLAINTS_EMAIL}`}
+              className="text-slate-300 underline decoration-slate-600 underline-offset-2 hover:text-teal-300"
+            >
+              {COMPLAINTS_EMAIL}
+            </a>
+            . We’ll acknowledge within 30 days, investigate without undue delay, and send a written outcome.
+            {" "}You can also complain to the{" "}
+            <a
+              href="https://ico.org.uk"
+              target="_blank"
+              rel="noreferrer"
+              className="text-slate-300 underline decoration-slate-600 underline-offset-2 hover:text-teal-300"
+            >
+              ICO
+            </a>
+            .
+          </p>
+        </footer>
       </div>
     </div>
   );

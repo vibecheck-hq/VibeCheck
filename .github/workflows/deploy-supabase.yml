@@ -25,3 +25,5 @@ jobs:
           version: latest
       - name: Deploy create-checkout Edge Function
         run: supabase functions deploy create-checkout --remote="$SUPABASE_PROJECT_REF" --no-verify-jwt --yes
+      - name: Deploy stripe-webhook Edge Function
+        run: supabase functions deploy stripe-webhook --remote="$SUPABASE_PROJECT_REF" --no-verify-jwt --yes

@@ -1,5 +1,9 @@
 import React, { useState } from "react";
-import { PASS_PRICE_DISPLAY, PASS_TOTAL_DECODES } from "../lib/config";
+import {
+  DEFAULT_GBP_PACK,
+  GBP_PACKS,
+  GbpPackId,
+} from "../lib/config";
 import {
   DecodeResult,
   PassState,
@@ -19,15 +23,24 @@ export const VibeCheckCheckoutButton: React.FC<
 > = ({ rawText, sessionUuid, activePass, hasTeaser, onDecoded }) => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [selectedPack, setSelectedPack] = useState<GbpPackId>(DEFAULT_GBP_PACK.id);
+  const [ukResidentConfirmed, setUkResidentConfirmed] = useState(false);
 
-  const disabled = loading || rawText.trim().length < 6;
+  const pack = GBP_PACKS.find((item) => item.id === selectedPack) ?? DEFAULT_GBP_PACK;
+  const disabled = loading || rawText.trim().length < 6 ||
+    (!activePass && !ukResidentConfirmed);
 
   async function handleClick() {
     if (disabled) return;
     setLoading(true);
     setError(null);
     try {
-      const response = await startCheckout(rawText, sessionUuid);
+      const response = await startCheckout(
+        rawText,
+        sessionUuid,
+        selectedPack,
+        ukResidentConfirmed,
+      );
       if (response.mode === "decoded") {
         onDecoded(response.result, response.pass);
         return;
@@ -51,11 +64,63 @@ export const VibeCheckCheckoutButton: React.FC<
     : activePass
       ? `Decode full message (1 of ${activePass.creditsRemaining} left)`
       : hasTeaser
-        ? `Unlock Full Read + ${PASS_TOTAL_DECODES} Decodes — ${PASS_PRICE_DISPLAY}`
-        : `Unlock ${PASS_TOTAL_DECODES} Full Decodes — ${PASS_PRICE_DISPLAY}`;
+        ? `Unlock Full Read + ${pack.decodes} Decodes — ${pack.price}`
+        : `Unlock ${pack.decodes} Full Decodes — ${pack.price}`;
 
   return (
     <div className="space-y-2.5">
+      {!activePass && (
+        <>
+          <div
+            className="grid grid-cols-3 gap-2"
+            role="radiogroup"
+            aria-label="Choose a decode pass"
+          >
+            {GBP_PACKS.map((item) => {
+              const selected = selectedPack === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  onClick={() => setSelectedPack(item.id)}
+                  className={`rounded-xl border p-3 text-left transition ${
+                    selected
+                      ? "border-teal-400 bg-teal-400/10 shadow-sm shadow-teal-500/10"
+                      : "border-slate-800 bg-slate-900/70 hover:border-slate-600"
+                  }`}
+                >
+                  <span className="block text-[11px] font-semibold text-slate-300">
+                    {item.name}
+                  </span>
+                  <span className="mt-1 block text-lg font-extrabold text-white">
+                    {item.price}
+                  </span>
+                  <span className="mt-0.5 block text-[10px] text-slate-400">
+                    {item.description}
+                  </span>
+                  {item.id === "insula_299" && (
+                    <span className="mt-1 block text-[9px] font-bold uppercase tracking-wide text-teal-300">
+                      Best value
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+          <label className="flex items-start gap-2.5 rounded-xl border border-slate-800 bg-slate-900/60 p-3 text-xs leading-relaxed text-slate-300">
+            <input
+              type="checkbox"
+              checked={ukResidentConfirmed}
+              onChange={(event) => setUkResidentConfirmed(event.target.checked)}
+              className="mt-0.5 accent-teal-400"
+            />
+            <span>I confirm I am located in the UK (GB-only launch)</span>
+          </label>
+        </>
+      )}
+
       <button
         type="button"
         onClick={handleClick}
@@ -77,7 +142,7 @@ export const VibeCheckCheckoutButton: React.FC<
       <p className="text-center text-xs text-slate-400">
         {activePass
           ? "Active pass detected — no extra charge."
-          : `One-time ${PASS_PRICE_DISPLAY} payment for ${PASS_TOTAL_DECODES} decodes · No subscription · Works on any browser with your recovery code.`}
+          : `One-time ${pack.price} payment for ${pack.decodes} decodes · No subscription · Works on any browser with your recovery code.`}
       </p>
     </div>
   );
