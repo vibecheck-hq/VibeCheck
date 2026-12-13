@@ -157,7 +157,7 @@ async function postApi(
     const timer = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
     try {
-      const res = await fetch(CREATE_CHECKOUT_URL, {
+      const res = await fetch(`${CREATE_CHECKOUT_URL}?forceFunctionRegion=eu-west-1`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",

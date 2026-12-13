@@ -215,10 +215,12 @@ async function callGeminiJson(
   geminiApiKey: string,
 ): Promise<Response> {
   const generationConfig: Record<string, unknown> = {
-    maxOutputTokens: 900,
+    maxOutputTokens: model === "gemini-3.5-flash-lite" ? 1024 : 2048,
     responseMimeType: "application/json",
   };
-  if (model === "gemini-3.8-flash") {
+  if (model === "gemini-3.5-flash-lite") {
+    generationConfig.thinkingConfig = { thinkingLevel: "MINIMAL" };
+  } else if (model === "gemini-3.8-flash") {
     generationConfig.thinkingConfig = { thinkingLevel: "LOW" };
   }
   return await fetch(
@@ -486,7 +488,10 @@ Deno.serve(async (request: Request) => {
     console.error("Invalid ALLOWED_ORIGINS configuration:", error);
     return new Response(JSON.stringify({ error: "Server origin configuration is invalid." }), {
       status: 500,
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-region",
+        "Content-Type": "application/json",
+      },
     });
   }
 
