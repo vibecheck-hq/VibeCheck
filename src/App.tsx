@@ -4,7 +4,6 @@ import {
   captureUtmParams,
   CHOICE_HUB_URL,
   COMPLAINTS_EMAIL,
-  isInAppWebView,
   SIBLING_APPS,
   UK_DATING_SAMPLES,
 } from "./lib/config";
@@ -96,10 +95,9 @@ export const App: React.FC = () => {
   const [recoverInput, setRecoverInput] = useState("");
   const [recoverLoading, setRecoverLoading] = useState(false);
   const [recoverError, setRecoverError] = useState<string | null>(null);
-  const [copiedLink, setCopiedLink] = useState<"restore" | "escape" | null>(null);
+  const [copiedLink, setCopiedLink] = useState<"restore" | null>(null);
   const [copyError, setCopyError] = useState<string | null>(null);
 
-  const inWebView = useMemo(() => isInAppWebView(), []);
   const autoRecoverStarted = useRef(false);
 
   useEffect(() => {
@@ -124,7 +122,7 @@ export const App: React.FC = () => {
     }
   }, [initial.cancelled]);
 
-  async function copyLink(kind: "restore" | "escape") {
+  async function copyLink(kind: "restore") {
     const recoveryCode = activePass?.recoveryCode ||
       new URLSearchParams(window.location.search).get("pass") || "";
     const url = `${window.location.origin}${window.location.pathname}${
@@ -215,26 +213,10 @@ export const App: React.FC = () => {
     <div
       className="min-h-screen bg-[#0E0F11] text-slate-100"
       style={{
-        paddingTop: inWebView
-          ? "max(68px, calc(env(safe-area-inset-top, 0px) + 52px))"
-          : "max(16px, env(safe-area-inset-top, 0px))",
+        paddingTop: "max(16px, env(safe-area-inset-top, 0px))",
         paddingBottom: "max(28px, env(safe-area-inset-bottom, 0px))",
       }}
     >
-      {inWebView && (
-        <div className="fixed left-1/2 top-[max(8px,env(safe-area-inset-top))] z-50 flex w-[calc(100%-1rem)] max-w-xl -translate-x-1/2 items-center justify-between gap-2 rounded-full border border-teal-400/35 bg-slate-950/95 px-3 py-2 shadow-xl shadow-black/40 backdrop-blur">
-          <span className="min-w-0 text-[10px] font-medium leading-tight text-slate-200 sm:text-xs">
-            In-app browser detected — open in Chrome/Safari for Apple Pay &amp; Google Pay
-          </span>
-          <button
-            type="button"
-            onClick={() => void copyLink("escape")}
-            className="shrink-0 rounded-full bg-teal-400 px-2.5 py-1.5 text-[10px] font-bold text-slate-950"
-          >
-            {copiedLink === "escape" ? "Copied" : "Copy Link"}
-          </button>
-        </div>
-      )}
       <div className="mx-auto flex w-full max-w-xl flex-col px-4">
         {/* Top Bar (12 o'clock) */}
         <header className="mb-5 flex items-center justify-between gap-2">
@@ -346,15 +328,34 @@ export const App: React.FC = () => {
             onReset={handleReset}
           />
         ) : (
-          <main className="space-y-5">
+          <main className="space-y-4">
             <div className="space-y-1.5 text-center">
               <h1 className="text-3xl font-extrabold tracking-tight text-white">
                 VibeCheck
               </h1>
-              <p className="text-sm text-slate-300">
-                Paste a message. Get the true intent, red &amp; green flags, and
-                3 natural UK replies.
+              <p className="text-xs text-slate-300">
+                Free preview, no login. Decode the subtext in any message.
               </p>
+            </div>
+
+            <div
+              className="flex flex-wrap justify-center gap-1.5"
+              aria-label="One-tap UK sample texts"
+            >
+              {UK_DATING_SAMPLES.map((sample) => (
+                <button
+                  key={sample.label}
+                  type="button"
+                  onClick={() => {
+                    setRawText(sample.text);
+                    setTeaser(null);
+                    setTeaserError(null);
+                  }}
+                  className="rounded-lg border border-slate-800 bg-slate-900/80 px-2.5 py-1.5 text-[11px] font-medium text-slate-300 hover:border-slate-600 hover:text-white"
+                >
+                  Try: {sample.label}
+                </button>
+              ))}
             </div>
 
             {cancelledNotice && (
@@ -367,7 +368,7 @@ export const App: React.FC = () => {
             {/* Input Box */}
             <section className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-4 shadow-xl">
               <textarea
-                rows={5}
+                rows={3}
                 maxLength={2500}
                 value={rawText}
                 onChange={(e) => {
@@ -379,23 +380,7 @@ export const App: React.FC = () => {
                 className="w-full resize-none rounded-xl border border-slate-800 bg-slate-950/90 p-3.5 text-sm leading-relaxed text-slate-100 placeholder:text-slate-500 focus:border-teal-400/70 focus:outline-none"
               />
 
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap gap-1.5">
-                  {UK_DATING_SAMPLES.map((sample) => (
-                    <button
-                      key={sample.label}
-                      type="button"
-                      onClick={() => {
-                        setRawText(sample.text);
-                        setTeaser(null);
-                        setTeaserError(null);
-                      }}
-                      className="rounded-lg border border-slate-800 bg-slate-950/80 px-2.5 py-1 text-[11px] font-medium text-slate-400 hover:border-slate-600 hover:text-slate-200"
-                    >
-                      Try: {sample.label}
-                    </button>
-                  ))}
-                </div>
+              <div className="flex items-center justify-end">
                 <span className="font-mono text-[11px] text-slate-500">
                   {rawText.length}/2500
                 </span>

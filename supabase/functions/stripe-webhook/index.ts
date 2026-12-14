@@ -1,15 +1,12 @@
-export {};
-
-interface StripeEvent {
-  id: string;
-  type: string;
-  data: { object: unknown };
-}
+import Stripe from "npm:stripe@17.7.0";
 
 interface CheckoutSession {
   id: string;
   payment_status?: string;
+  amount_total?: number | null;
+  created?: number;
   payment_intent?: string | { id?: string } | null;
+  customer_details?: { email?: string | null };
   metadata?: Record<string, string>;
 }
 
@@ -19,6 +16,10 @@ function checkoutSession(value: unknown): CheckoutSession {
     : {};
   if (typeof raw.id !== "string") throw new Error("Checkout session has no ID.");
   const paymentIntent = raw.payment_intent;
+  const customerDetails = raw.customer_details && typeof raw.customer_details === "object" &&
+      !Array.isArray(raw.customer_details)
+    ? raw.customer_details as Record<string, unknown>
+    : {};
   let paymentIntentValue: CheckoutSession["payment_intent"] = null;
   if (typeof paymentIntent === "string") {
     paymentIntentValue = paymentIntent;
@@ -32,7 +33,12 @@ function checkoutSession(value: unknown): CheckoutSession {
   return {
     id: raw.id,
     payment_status: typeof raw.payment_status === "string" ? raw.payment_status : undefined,
+    amount_total: typeof raw.amount_total === "number" ? raw.amount_total : null,
+    created: typeof raw.created === "number" ? raw.created : undefined,
     payment_intent: paymentIntentValue,
+    customer_details: {
+      email: typeof customerDetails.email === "string" ? customerDetails.email : null,
+    },
     metadata,
   };
 }
@@ -41,43 +47,6 @@ function jsonResponse(body: Record<string, unknown>, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: { "Content-Type": "application/json" },
-  });
-}
-
-function hex(bytes: Uint8Array): string {
-  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
-async function verifyStripeSignature(
-  payload: string,
-  signatureHeader: string,
-  secret: string,
-): Promise<boolean> {
-  const parts = signatureHeader.split(",").map((part) => part.trim().split("=", 2));
-  const timestamp = parts.find(([key]) => key === "t")?.[1];
-  const signatures = parts.filter(([key]) => key === "v1").map(([, value]) => value);
-  if (!timestamp || !/^\d+$/.test(timestamp) || signatures.length === 0) return false;
-  if (Math.abs(Date.now() / 1000 - Number(timestamp)) > 300) return false;
-
-  const key = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const digest = hex(new Uint8Array(await crypto.subtle.sign(
-    "HMAC",
-    key,
-    new TextEncoder().encode(`${timestamp}.${payload}`),
-  )));
-  return signatures.some((signature) => {
-    if (!/^[\da-f]{64}$/i.test(signature)) return false;
-    let mismatch = 0;
-    for (let index = 0; index < digest.length; index++) {
-      mismatch |= digest.charCodeAt(index) ^ signature.toLowerCase().charCodeAt(index);
-    }
-    return mismatch === 0;
   });
 }
 
@@ -150,7 +119,71 @@ async function releaseEvent(eventId: string): Promise<void> {
     "DELETE",
   );
   if (!response.ok) {
-    console.error(`Could not release failed Stripe event ${eventId} (HTTP ${response.status}).`);
+    console.error(`Could not release failed Stripe event (HTTP ${response.status}).`);
+  }
+}
+
+async function sha256Normalized(value: string | null | undefined): Promise<string | null> {
+  const normalized = value?.trim().toLowerCase();
+  if (!normalized) return null;
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(normalized),
+  );
+  return Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, "0")
+  ).join("");
+}
+
+async function sendMetaPurchase(session: CheckoutSession): Promise<void> {
+  const pixelId = Deno.env.get("META_PIXEL_ID")?.trim();
+  const accessToken = Deno.env.get("META_CAPI_TOKEN")?.trim();
+  if (!pixelId || !accessToken || session.payment_status !== "paid") return;
+
+  if (typeof session.amount_total !== "number") {
+    throw new Error("Paid checkout session is missing its total.");
+  }
+  const metadata = session.metadata ?? {};
+  const tierId = metadata.tier_id || metadata.pack_id;
+  if (!tierId) throw new Error("Paid checkout session is missing its tier.");
+
+  const userData: Record<string, string | string[]> = {};
+  const emailHash = await sha256Normalized(session.customer_details?.email);
+  const externalIdHash = await sha256Normalized(metadata.external_id);
+  if (emailHash) userData.em = [emailHash];
+  if (externalIdHash) userData.external_id = [externalIdHash];
+  for (const key of ["fbp", "fbc", "client_ip_address", "client_user_agent"]) {
+    const value = metadata[key]?.trim();
+    if (value) userData[key] = value;
+  }
+
+  const response = await fetch(
+    `https://graph.facebook.com/v26.0/${encodeURIComponent(pixelId)}/events`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        data: [{
+          event_name: "Purchase",
+          event_time: session.created ?? Math.floor(Date.now() / 1000),
+          event_id: session.id,
+          event_source_url: metadata.event_source_url || "https://trychoice.uk/",
+          action_source: "website",
+          user_data: userData,
+          custom_data: {
+            value: session.amount_total / 100,
+            currency: "GBP",
+            content_ids: [tierId],
+          },
+        }],
+      }),
+    },
+  );
+  if (!response.ok) {
+    throw new Error(`Meta CAPI request failed (HTTP ${response.status}).`);
   }
 }
 
@@ -177,6 +210,9 @@ async function fulfillCheckout(
     const decodeJobId = metadata.decode_job_id;
     const packId = metadata.pack_id;
     const packCredits: Record<string, number> = {
+      single_decode_199: 1,
+      five_pack_499: 5,
+      dating_season_pass_799: 20,
       entry_199: 10,
       insula_299: 18,
       deep_thread_499: 35,
@@ -212,6 +248,7 @@ async function fulfillCheckout(
       );
       if (!response.ok) throw new Error(`Could not unlock decode job (HTTP ${response.status}).`);
     }
+    await sendMetaPurchase(session);
     return jsonResponse({ received: true });
   } catch (error) {
     await releaseEvent(eventId);
@@ -219,43 +256,47 @@ async function fulfillCheckout(
   }
 }
 
-Deno.serve(async (request: Request) => {
-  if (request.method === "OPTIONS") {
+Deno.serve(async (req: Request) => {
+  if (req.method === "OPTIONS") {
     return new Response("ok", {
       headers: { "Access-Control-Allow-Methods": "POST, OPTIONS" },
     });
   }
-  if (request.method !== "POST") return jsonResponse({ error: "Method not allowed." }, 405);
+  if (req.method !== "POST") return jsonResponse({ error: "Method not allowed." }, 405);
 
-  const signature = request.headers.get("Stripe-Signature");
+  const signature = req.headers.get("Stripe-Signature");
   if (!signature) return jsonResponse({ error: "Missing Stripe-Signature header." }, 400);
   const secret = Deno.env.get("STRIPE_WEBHOOK_SECRET")?.trim();
   if (!secret) return jsonResponse({ error: "Stripe webhook secret is not configured." }, 500);
+  const stripeKey = Deno.env.get("STRIPE_SECRET_KEY")?.trim();
+  if (!stripeKey) return jsonResponse({ error: "Stripe webhook configuration is incomplete." }, 500);
 
-  const body = await request.text();
+  const body = await req.text();
+  const stripe = new Stripe(stripeKey, { httpClient: Stripe.createFetchHttpClient() });
+  let event: Stripe.Event;
   try {
-    if (!await verifyStripeSignature(body, signature, secret)) {
-      return jsonResponse({ error: "Invalid Stripe-Signature." }, 400);
-    }
-  } catch (error) {
-    console.error("Stripe signature verification failed:", error);
+    event = await stripe.webhooks.constructEventAsync(
+      body,
+      signature,
+      secret,
+      undefined,
+      Stripe.createSubtleCryptoProvider(),
+    );
+  } catch {
+    console.error("Stripe webhook signature verification failed.");
     return jsonResponse({ error: "Invalid Stripe-Signature." }, 400);
   }
 
   try {
-    const event = JSON.parse(body) as StripeEvent;
-    if (!event || typeof event.id !== "string" || typeof event.type !== "string") {
-      throw new Error("Signed Stripe event has an invalid shape.");
-    }
     if (event.type === "checkout.session.completed") {
-      return await fulfillCheckout(event.id, checkoutSession(event.data?.object));
+      return await fulfillCheckout(event.id, checkoutSession(event.data.object));
     }
     if (!await markEventProcessed(event.id)) {
       return jsonResponse({ received: true, duplicate: true });
     }
     return jsonResponse({ received: true });
-  } catch (error) {
-    console.error("Stripe webhook processing error:", error);
+  } catch {
+    console.error("Stripe webhook processing failed.");
     return jsonResponse({ error: "Webhook processing failed." }, 500);
   }
 });

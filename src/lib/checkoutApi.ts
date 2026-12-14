@@ -7,9 +7,11 @@ import {
   safeStorageRemove,
   safeStorageSet,
 } from "./config";
+import { createMetaEventId, trackMetaEvent } from "./metaPixel";
 
 const PASS_STORAGE_KEY = "vibecheck_pass_v1";
 const DRAFT_STORAGE_KEY = "vibecheck_pending_draft_v1";
+const EXTERNAL_ID_STORAGE_KEY = "vibecheck_external_id_v1";
 const DRAFT_TTL_MS = 30 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 35_000;
 const RETRYABLE_STATUSES = new Set([408, 429, 502, 503, 504]);
@@ -63,6 +65,26 @@ export type VerifyResponse =
   | { status: "pending" }
   | { status: "pass_ready"; pass: PassState }
   | { status: "unlocked"; result: DecodeResult; pass: PassState };
+
+function getFirstPartyCookie(name: "_fbp" | "_fbc"): string | null {
+  if (typeof document === "undefined") return null;
+  const prefix = `${name}=`;
+  const cookie = document.cookie
+    .split(";")
+    .map((part) => part.trim())
+    .find((part) => part.startsWith(prefix));
+  return cookie ? cookie.slice(prefix.length) || null : null;
+}
+
+function getPersistentExternalId(): string {
+  const stored = safeStorageGet("local", EXTERNAL_ID_STORAGE_KEY);
+  if (stored && /^[\da-f]{8}-([\da-f]{4}-){3}[\da-f]{12}$/i.test(stored)) {
+    return stored;
+  }
+  const externalId = createMetaEventId();
+  safeStorageSet("local", EXTERNAL_ID_STORAGE_KEY, externalId);
+  return externalId;
+}
 
 export function getSavedPass(): PassState | null {
   const raw = safeStorageGet("local", PASS_STORAGE_KEY);
@@ -215,7 +237,28 @@ export async function requestTeaser(rawText: string): Promise<TeaserResult> {
   if (!data.teaser || typeof data.teaser !== "object") {
     throw new Error("Could not generate preview. Please try again.");
   }
-  return data.teaser as TeaserResult;
+  const teaser = data.teaser as Partial<TeaserResult>;
+  const counts = teaser.locked_counts;
+  if (
+    typeof teaser.headline !== "string" ||
+    !teaser.headline.trim() ||
+    typeof teaser.context_read !== "string" ||
+    !teaser.context_read.trim() ||
+    typeof teaser.red_flag_preview !== "string" ||
+    !counts ||
+    typeof counts.redFlagsTotal !== "number" ||
+    typeof counts.greenFlagsTotal !== "number" ||
+    typeof counts.phrasesTotal !== "number" ||
+    typeof counts.repliesTotal !== "number"
+  ) {
+    throw new Error("Could not generate preview. Please try again.");
+  }
+  trackMetaEvent(
+    "ViewContent",
+    { content_name: "free_preview_verdict" },
+    createMetaEventId(),
+  );
+  return teaser as TeaserResult;
 }
 
 export async function startCheckout(
@@ -238,6 +281,9 @@ export async function startCheckout(
       passSessionId: existingPass?.stripeSessionId ?? "",
       returnOrigin: getCurrentReturnOrigin(),
       utm: getStoredUtmParams(),
+      fbp: getFirstPartyCookie("_fbp"),
+      fbc: getFirstPartyCookie("_fbc"),
+      external_id: getPersistentExternalId(),
     },
     Boolean(existingPass), // Auto-retry pass decodes; avoid duplicate checkout creation
   );

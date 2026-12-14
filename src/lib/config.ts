@@ -6,34 +6,37 @@ export const CREATE_CHECKOUT_URL = `${SUPABASE_URL}/functions/v1/create-checkout
 
 export const GBP_PACKS = [
   {
-    id: "entry_199",
-    name: "Entry",
-    price: "£1.99",
-    pricePence: 199,
-    decodes: 10,
-    description: "10 full reads",
-  },
-  {
-    id: "insula_299",
-    name: "Insula-Bypass",
-    price: "£2.99",
-    pricePence: 299,
-    decodes: 18,
-    description: "18 full reads",
-  },
-  {
-    id: "deep_thread_499",
-    name: "Deep Thread",
+    id: "five_pack_499",
+    name: "5-Pack",
     price: "£4.99",
     pricePence: 499,
-    decodes: 35,
-    description: "35 full reads",
+    decodes: 5,
+    description: "5 full decodes",
+    badge: "Most Popular",
+  },
+  {
+    id: "dating_season_pass_799",
+    name: "Dating Season Pass",
+    price: "£7.99",
+    pricePence: 799,
+    decodes: 20,
+    description: "20 Decodes",
+    badge: "20 Decodes",
+  },
+  {
+    id: "single_decode_199",
+    name: "Single Decode",
+    price: "£1.99",
+    pricePence: 199,
+    decodes: 1,
+    description: "1 full decode",
+    badge: "Downsell",
   },
 ] as const;
 
 export type GbpPackId = (typeof GBP_PACKS)[number]["id"];
 
-export const DEFAULT_GBP_PACK = GBP_PACKS[1];
+export const DEFAULT_GBP_PACK = GBP_PACKS[0];
 export const PASS_PRICE_DISPLAY = DEFAULT_GBP_PACK.price;
 export const PASS_TOTAL_DECODES = DEFAULT_GBP_PACK.decodes;
 export const COMPLAINTS_EMAIL = "vibecheckgenz01@gmail.com";

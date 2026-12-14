@@ -19,6 +19,8 @@ jobs:
         with:
           node-version: 20
       - run: npm install && npm run build
+        env:
+          VITE_META_PIXEL_ID: ${{ vars.VITE_META_PIXEL_ID || secrets.VITE_META_PIXEL_ID }}
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v4
         with:
