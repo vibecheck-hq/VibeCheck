@@ -7,23 +7,17 @@ const DEFAULT_ALLOWED_ORIGINS = [
 ];
 const DEFAULT_RETURN_ORIGIN = "https://vibecheck-hq.github.io/VibeCheck";
 const PACKS = {
-  entry_199: {
-    amount: 199,
-    credits: 10,
-    name: "VibeCheck Entry Pass — 10 Decodes",
-    description: "10 full AI subtext decodes with phrase analysis and reply options.",
+  single_decode_199: {
+    credits: 1,
+    priceIdEnv: "STRIPE_PRICE_199",
   },
-  insula_299: {
-    amount: 299,
-    credits: 18,
-    name: "VibeCheck Insula-Bypass — 18 Decodes",
-    description: "18 full AI subtext decodes with phrase analysis and reply options.",
+  five_pack_499: {
+    credits: 5,
+    priceIdEnv: "STRIPE_PRICE_499",
   },
-  deep_thread_499: {
-    amount: 499,
-    credits: 35,
-    name: "VibeCheck Deep Thread — 35 Decodes",
-    description: "35 full AI subtext decodes with phrase analysis and reply options.",
+  dating_season_pass_799: {
+    credits: 20,
+    priceIdEnv: "STRIPE_PRICE_799",
   },
 } as const;
 type PackId = keyof typeof PACKS;
@@ -82,6 +76,9 @@ interface RequestBody {
   utm?: unknown;
   packId?: unknown;
   ukResidentConfirmed?: unknown;
+  fbp?: unknown;
+  fbc?: unknown;
+  external_id?: unknown;
 }
 
 class HttpError extends Error {
@@ -580,15 +577,28 @@ Deno.serve(async (request: Request) => {
     const packId = asString(body.packId) as PackId;
     const pack = PACKS[packId];
     if (!pack) throw new HttpError("Choose a valid VibeCheck pass.", 400);
+    const stripePriceId = Deno.env.get(pack.priceIdEnv)?.trim();
+    if (!stripePriceId) {
+      throw new Error(`${pack.priceIdEnv} is missing from Edge Function secrets.`);
+    }
+    if (!/^price_[A-Za-z0-9]+$/.test(stripePriceId)) {
+      throw new Error(`${pack.priceIdEnv} must contain a Stripe Price ID.`);
+    }
 
     const sessionUuid = asString(body.sessionUuid) || crypto.randomUUID();
     const recoveryCode = createRecoveryCode();
     const decodeJobId = await insertDecodeJob(rawText);
     const returnUrl = validatedReturnUrl(asString(body.returnOrigin), allowedOrigins);
     const utm = normalizedUtm(body.utm);
+    const clientIpAddress = (
+      asString(request.headers.get("cf-connecting-ip")) ||
+      asString(request.headers.get("x-forwarded-for")?.split(",")[0])
+    ).slice(0, 100);
+    const clientUserAgent = asString(request.headers.get("user-agent")).slice(0, 500);
     const metadata: Record<string, string> = {
       source: "vibecheck",
       pack_id: packId,
+      tier_id: packId,
       decodes_credit: String(pack.credits),
       decode_job_id: decodeJobId,
       uk_resident_confirmed: "true",
@@ -597,23 +607,37 @@ Deno.serve(async (request: Request) => {
       raw_text: rawText.slice(0, 450),
       decodes_total: String(pack.credits),
       decodes_used: "0",
+      event_source_url: returnUrl.slice(0, 500),
+      fbp: asString(body.fbp).slice(0, 500),
+      fbc: asString(body.fbc).slice(0, 500),
+      external_id: asString(body.external_id).slice(0, 500),
+      client_ip_address: clientIpAddress,
+      client_user_agent: clientUserAgent,
       ...utm,
     };
+    const sessionOnlyMetadata = new Set([
+      "tier_id",
+      "event_source_url",
+      "fbp",
+      "fbc",
+      "external_id",
+      "client_ip_address",
+      "client_user_agent",
+    ]);
     const params = new URLSearchParams({
       mode: "payment",
       billing_address_collection: "required",
       success_url: `${returnUrl}/?session=${encodeURIComponent(sessionUuid)}&cs={CHECKOUT_SESSION_ID}`,
       cancel_url: `${returnUrl}/?cancelled=1`,
       client_reference_id: recoveryCode,
+      "line_items[0][price]": stripePriceId,
       "line_items[0][quantity]": "1",
-      "line_items[0][price_data][currency]": "gbp",
-      "line_items[0][price_data][unit_amount]": String(pack.amount),
-      "line_items[0][price_data][product_data][name]": pack.name,
-      "line_items[0][price_data][product_data][description]": pack.description,
     });
     for (const [key, value] of Object.entries(metadata)) {
       params.set(`metadata[${key}]`, value);
-      params.set(`payment_intent_data[metadata][${key}]`, value);
+      if (!sessionOnlyMetadata.has(key)) {
+        params.set(`payment_intent_data[metadata][${key}]`, value);
+      }
     }
     const session = await stripeRequest<StripeSession>(stripeKey, "checkout/sessions", "POST", params);
     if (!session.url) throw new Error("Stripe did not return a checkout URL.");

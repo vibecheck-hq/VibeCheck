@@ -3,6 +3,9 @@ import { createRoot } from "react-dom/client";
 import App from "./App";
 import "./index.css";
 import { isInAppWebView } from "./lib/config";
+import { initializeMetaPixel } from "./lib/metaPixel";
+
+initializeMetaPixel();
 
 const params = new URLSearchParams(window.location.search);
 const isStripeReturn =
