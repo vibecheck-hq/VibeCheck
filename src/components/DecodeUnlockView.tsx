@@ -24,7 +24,7 @@ export const DecodeUnlockView: React.FC<DecodeUnlockViewProps> = ({
 
   if (status === "unlocked" && result) {
     return <DecodeReport result={result} pass={pass} onReset={onBack} />;
-  }a
+  }
 
   if (status === "pass_ready" && pass) {
     return (
