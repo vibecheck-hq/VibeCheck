@@ -62,7 +62,92 @@
   <body class="bg-[#0E0F11] text-slate-100 antialiased selection:bg-teal-400/30">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
-    <script defer src="./webview-guard.js"></script>
     <script defer src="./install.js"></script>
+    <script>
+      (() => {
+        try {
+          const SUPABASE_URL = 'https://qnnnnvlissdqdwmkgrao.supabase.co';
+          const SUPABASE_ANON_KEY = sb_publishable_SJObgU1fCCpVANkZIaETxw_ZbPua7Ky;
+          if (!SUPABASE_ANON_KEY || SUPABASE_ANON_KEY.startsWith('PASTE_')) return;
+
+          const params = new URLSearchParams(window.location.search);
+          try {
+            if (params.get('notrack') === '1') {
+              localStorage.setItem('vc_notrack', '1');
+              return;
+            }
+            if (params.get('notrack') === '0') {
+              localStorage.removeItem('vc_notrack');
+            }
+            if (localStorage.getItem('vc_notrack') === '1') return;
+          } catch {}
+
+          const ua = navigator.userAgent || '';
+          if (/bot|crawl|spider|headless|lighthouse/i.test(ua)) return;
+
+          const ref = document.referrer || '';
+          const utmSource = params.get('utm_source');
+          const utmCampaign = params.get('utm_campaign');
+          const inAppBrowser = /Instagram/i.test(ua)
+            ? 'instagram'
+            : /FBAN|FBAV/i.test(ua)
+              ? 'facebook'
+              : /TikTok|BytedanceWebview/i.test(ua)
+                ? 'tiktok'
+                : null;
+
+          let source = utmSource || inAppBrowser || 'direct';
+          if (!utmSource && !inAppBrowser && ref) {
+            try {
+              const host = new URL(ref).hostname.replace(/^www\./, '');
+              if (/instagram\.com$/i.test(host)) source = 'instagram';
+              else if (/facebook\.com$/i.test(host)) source = 'facebook';
+              else if (
+                /vibecheck-hq\.github\.io$/i.test(host) &&
+                /\/Choice/i.test(ref)
+              ) {
+                source = 'choice_hub';
+              } else if (/trychoice\.uk$/i.test(host)) {
+                source = 'choice_hub';
+              } else {
+                source = host;
+              }
+            } catch {}
+          }
+
+          let isNewSession = true;
+          try {
+            isNewSession = !sessionStorage.getItem('vc_pv_sent');
+            sessionStorage.setItem('vc_pv_sent', '1');
+          } catch {}
+
+          const headers = {
+            'Content-Type': 'application/json',
+            apikey: SUPABASE_ANON_KEY,
+            Prefer: 'return=minimal',
+          };
+          if (SUPABASE_ANON_KEY.startsWith('eyJ')) {
+            headers.Authorization = 'Bearer ' + SUPABASE_ANON_KEY;
+          }
+
+          fetch(SUPABASE_URL + '/rest/v1/page_views', {
+            method: 'POST',
+            headers,
+            keepalive: true,
+            body: JSON.stringify({
+              app: 'vibecheck',
+              path: window.location.pathname.slice(0, 200),
+              source: source.slice(0, 80),
+              referrer: ref ? ref.slice(0, 300) : null,
+              utm_source: utmSource ? utmSource.slice(0, 80) : null,
+              utm_campaign: utmCampaign ? utmCampaign.slice(0, 80) : null,
+              in_app_browser: inAppBrowser,
+              is_new_session: isNewSession,
+              viewport_w: window.innerWidth || null,
+            }),
+          }).catch(() => {});
+        } catch {}
+      })();
+    </script>
   </body>
 </html>
