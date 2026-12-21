@@ -44,7 +44,7 @@
       content="Paste a text. See the real intent, red & green flags, and 3 natural UK replies in 5 seconds."
     />
     <meta
-      name="twitter:image"
+      property="twitter:image"
       content="https://vibecheck-hq.github.io/VibeCheck/icon-512.png"
     />
 
@@ -67,7 +67,7 @@
       (() => {
         try {
           const SUPABASE_URL = 'https://qnnnnvlissdqdwmkgrao.supabase.co';
-          const SUPABASE_ANON_KEY = sb_publishable_SJObgU1fCCpVANkZIaETxw_ZbPua7Ky;
+          const SUPABASE_ANON_KEY = 'sb_publishable_SJObgU1fCCpVANkZIaETxw_ZbPua7Ky';
           if (!SUPABASE_ANON_KEY || SUPABASE_ANON_KEY.startsWith('PASTE_')) return;
 
           const params = new URLSearchParams(window.location.search);
